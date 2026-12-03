@@ -1,0 +1,11 @@
+.build/
+.swiftpm/
+*.xcodeproj/
+xcuserdata/
+DerivedData/
+.DS_Store
+# Recordings and verification artifacts
+*.m4a
+*.wav
+*.caf
+/verification-output/

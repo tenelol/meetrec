@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.tenelol.meetrec</string>
+	<key>CFBundleName</key>
+	<string>meetrec</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>meetrec records your microphone into a local audio file.</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>meetrec records system audio into a local audio file.</string>
+</dict>
+</plist>
