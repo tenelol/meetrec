@@ -137,7 +137,7 @@ enum RecordingRun {
             Console.line("Waiting for audio... If macOS shows a permission dialog, please allow it.")
         }
         do {
-            try await recorder.start()
+            try await recorder.start(cancelRequested: { signals.withLock { !$0.isEmpty } })
             slowStartHint.cancel()
         } catch {
             slowStartHint.cancel()
@@ -182,11 +182,14 @@ enum RecordingRun {
 
     private static func report(_ summary: Recorder.Summary, url: URL) -> Int32 {
         Console.line("Peak levels: system \(Console.decibels(summary.systemPeak)), microphone \(Console.decibels(summary.microphonePeak))")
-        if summary.systemPeak == 0 {
+        // Devices deliver a moment of digital silence while starting, so a recording of a
+        // fraction of a second says nothing about permissions or muting.
+        let longEnoughToJudge = summary.duration >= 1
+        if summary.systemPeak == 0, longEnoughToJudge {
             Console.line("Warning: system audio was completely silent. If something was playing, allow your terminal app in "
                 + "System Settings > Privacy & Security > Screen & System Audio Recording (System Audio Recording Only).")
         }
-        if summary.microphonePeak == 0 {
+        if summary.microphonePeak == 0, longEnoughToJudge {
             Console.line("Warning: the microphone was completely silent. Check that the input is not muted and that your "
                 + "terminal app is allowed in System Settings > Privacy & Security > Microphone.")
         }

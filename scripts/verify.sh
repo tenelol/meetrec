@@ -116,7 +116,8 @@ check "signal at launch: exits within 3 s" "between $took 0 3"
 if [[ -n "$(newest "$dir")" ]]; then
     check "signal at launch: saved file decodes, exit 0" "[[ $status == 0 ]] && '$analyze' '$(newest "$dir")' >/dev/null"
 else
-    check "signal at launch: reports cancellation with 128+SIGTERM" "[[ $status == 143 ]] && grep -q 'Nothing was saved' '$out/last.log'"
+    # Before meetrec has installed its handlers the default action applies, without a message.
+    check "signal at launch: exits with 128+SIGTERM and leaves no file" "[[ $status == 143 && -z \"\$(ls -A '$dir' 2>/dev/null)\" ]]"
 fi
 
 section "Repeated recordings and paths with spaces / Japanese"

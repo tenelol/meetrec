@@ -101,7 +101,11 @@ public actor Recorder {
     /// Opens the devices, waits until audio actually flows, then creates the output file.
     /// On failure everything opened so far is released and no file is left behind.
     /// Throws `.nothingRecorded` when `stop()` was requested before or during the start.
-    public func start() async throws(MeetrecError) {
+    ///
+    /// - Parameter cancelRequested: Checked just before the file is created. Opening the
+    ///   devices blocks this actor, so a stop request made meanwhile cannot reach `stop()`
+    ///   in time; this lets the caller cancel the start anyway.
+    public func start(cancelRequested: @Sendable () -> Bool = { false }) async throws(MeetrecError) {
         guard state == .idle else { throw .nothingRecorded }
         state = .starting
         do throws(MeetrecError) {
@@ -109,6 +113,7 @@ public actor Recorder {
             try await waitForAudio()
             // stop() ran while we were waiting and already released everything.
             guard state == .starting else { throw .nothingRecorded }
+            guard !cancelRequested() else { throw .nothingRecorded }
             sink = try makeSink()
         } catch {
             if state == .starting {

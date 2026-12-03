@@ -117,6 +117,19 @@ import Testing
         #expect(sink.created == 0 && sink.finishCount == 0)
     }
 
+    /// A stop request that arrives while the devices are being opened cancels the start.
+    @Test func cancelRequestedDuringDeviceSetupSavesNothing() async {
+        let session = FakeSession()
+        session.deliver(frames: 480)
+        let capture = FakeCapture([.success(session)])
+        let sink = FakeSink()
+        let recorder = Recorder(options: Self.fastOptions(), captureFactory: capture.factory, makeSink: sink.factory)
+        await #expect(throws: MeetrecError.nothingRecorded) { try await recorder.start(cancelRequested: { true }) }
+        #expect(session.stopCount == 1)
+        #expect(sink.created == 0)
+        #expect(await recorder.state == .failed)
+    }
+
     @Test func stopBeforeStartSavesNothing() async {
         let sink = FakeSink()
         let recorder = Recorder(captureFactory: FakeCapture([]).factory, makeSink: sink.factory)
