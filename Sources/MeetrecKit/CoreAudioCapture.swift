@@ -95,7 +95,9 @@ public final class CoreAudioCaptureSession: CaptureSession, @unchecked Sendable 
             kAudioAggregateDeviceMainSubDeviceKey: microphoneUID,
             kAudioAggregateDeviceIsPrivateKey: true,
             kAudioAggregateDeviceIsStackedKey: false,
-            kAudioAggregateDeviceTapAutoStartKey: true,
+            // Not auto-start: with it, IO would not begin until some app plays audio,
+            // so nothing (not even the microphone) would be recorded during silence.
+            kAudioAggregateDeviceTapAutoStartKey: false,
             kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: microphoneUID]],
             kAudioAggregateDeviceTapListKey: [[
                 kAudioSubTapUIDKey: tapDescription.uuid.uuidString,
