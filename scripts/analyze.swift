@@ -1,6 +1,6 @@
 // Verification tool: decodes a recording and reports measurable facts about it.
 // Build: swiftc -O scripts/analyze.swift -o .build/analyze
-// Usage: analyze <file> [--tone <Hz>]... [--window <ms>]
+// Usage: analyze <file> [--tone <Hz>]... [--window <ms>] [--onsets]
 import AVFoundation
 import Foundation
 
@@ -9,6 +9,8 @@ guard let path = arguments.first else { print("usage: analyze <file> [--tone Hz]
 arguments.removeFirst()
 var tones: [Double] = []
 var windowMilliseconds = 100.0
+let onsets = arguments.contains("--onsets")
+arguments.removeAll { $0 == "--onsets" }
 while arguments.count >= 2 {
     if arguments[0] == "--tone" { tones.append(Double(arguments[1])!) }
     if arguments[0] == "--window" { windowMilliseconds = Double(arguments[1])! }
@@ -89,6 +91,14 @@ for tone in tones {
     let reference = amplitude.sorted()[Int(Double(windowCount) * 0.9)]
     let present = amplitude.map { $0 > reference * 0.5 }
     guard let first = present.firstIndex(of: true), let last = present.lastIndex(of: true) else { print("tone \(tone): absent"); continue }
+    if onsets {
+        // Start time of every separate burst of the tone, for timeline drift measurements.
+        var starts: [String] = []
+        for w in first...last where present[w] && (w == first || !present[w - 1]) {
+            starts.append(String(format: "%.2f", Double(w) * windowMilliseconds / 1000))
+        }
+        print("tone \(Int(tone)) Hz onsets_s: \(starts.joined(separator: " "))")
+    }
     let inside = Array(present[first...last])
     let gaps = runs(inside.map { !$0 })
     // Purity: share of the window's energy that is the tone itself (drops when audio glitches).

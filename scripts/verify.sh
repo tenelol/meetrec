@@ -23,7 +23,9 @@ newest() { ls -t "$1"/*.m4a 2>/dev/null | head -1; }
 # record <dir> <seconds> <signal> [command to run 1 s after start]
 record() {
     local dir="$1" seconds="$2" signal="$3" during="${4:-}"
-    "$bin" "$dir" 2>"$out/last.log" &
+    # An empty <dir> runs meetrec without arguments. meetrec is started directly (not in
+    # a subshell) so that $! is its own PID and the signal reaches it.
+    if [[ -n "$dir" ]]; then "$bin" "$dir" 2>"$out/last.log" & else "$bin" 2>"$out/last.log" & fi
     local pid=$!
     if [[ -n "$during" ]]; then sleep 1; eval "$during"; fi
     sleep "$seconds"
@@ -101,9 +103,11 @@ done
 check "5 consecutive recordings exit 0" "[[ $ok == 1 ]]"
 check "5 distinct files, none overwritten" "[[ $(ls "$dir"/*.m4a | wc -l) -eq 5 ]]"
 check "all 5 files decode" "for f in \"$dir\"/*.m4a; do '$analyze' \"\$f\" >/dev/null || exit 1; done"
-(cd "$out" && rm -rf relative && status=$("$bin" relative/sub 2>/dev/null & pid=$!; sleep 1.5; kill -INT $pid; wait $pid; echo $?) && check "relative path is created under the working directory" "[[ -n \"\$(ls '$out/relative/sub'/*.m4a)\" ]]")
-(cd "$out/relative" && "$bin" 2>/dev/null & pid=$!; sleep 1.5; kill -INT $pid; wait $pid) || true
-check "no argument saves into the working directory" "[[ -n \"\$(ls '$out/relative'/*.m4a)\" ]]"
+rm -rf "$out/relative"
+status=$(cd "$out" && record relative/sub 1 INT)
+check "relative path is created under the working directory" "[[ $status == 0 && -n \"\$(ls '$out/relative/sub'/*.m4a)\" ]]"
+status=$(cd "$out/relative" && record "" 1 INT)
+check "no argument saves into the working directory" "[[ $status == 0 && -n \"\$(ls '$out/relative'/*.m4a)\" ]]"
 
 section "Duration matches wall time, CPU and memory (60 s)"
 dir="$out/minute"; rm -rf "$dir"
