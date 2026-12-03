@@ -67,7 +67,8 @@ public final class CaptureProcessor: @unchecked Sendable {
         // shorten the cycle, so the frame count comes from the buffers that carry data.
         var frames = Self.frameCount(buffers[layout.systemBuffer])
         for index in layout.microphoneBuffers { frames = min(frames, Self.frameCount(buffers[index])) }
-        guard frames != Int.max else { return }
+        // Nothing to record in this cycle; it must not count as audio having arrived.
+        guard frames != Int.max, frames > 0 else { return }
 
         if let sampleTime {
             let missing = TimelineGap.missingFrames(expected: expectedSampleTime, actual: sampleTime, maxFrames: maxGapFrames)
@@ -103,14 +104,15 @@ public final class CaptureProcessor: @unchecked Sendable {
     @inline(__always)
     private static func frameCount(_ buffer: AudioBuffer) -> Int {
         let channels = Int(buffer.mNumberChannels)
-        guard buffer.mData != nil, channels > 0 else { return .max }
-        return Int(buffer.mDataByteSize) / (MemoryLayout<Float>.size * channels)
+        let frames = Int(buffer.mDataByteSize) / (MemoryLayout<Float>.size * max(channels, 1))
+        guard buffer.mData != nil, channels > 0, frames > 0 else { return .max }
+        return frames
     }
 
     @inline(__always)
     private func mix(_ buffer: AudioBuffer, offset: Int, frames: Int, peak: borrowing Atomic<UInt32>) {
         let channels = Int(buffer.mNumberChannels)
-        guard channels > 0, let data = buffer.mData?.assumingMemoryBound(to: Float.self) else { return }
+        guard Self.frameCount(buffer) != .max, let data = buffer.mData?.assumingMemoryBound(to: Float.self) else { return }
         let source = data + offset * channels
         updatePeak(peak, Mixer.peak(source, channels: channels, frames: frames))
         Mixer.accumulate(source, channels: channels, frames: frames, into: scratch)

@@ -6,15 +6,14 @@ import Foundation
 public final class SignalWatcher: @unchecked Sendable {
     public static let terminationSignals: [Int32] = [SIGINT, SIGTERM, SIGHUP]
 
-    private let signals: [Int32]
+    private var previous: [(Int32, sig_t?)] = []
     private var sources: [DispatchSourceSignal] = []
 
     public init(signals: [Int32] = terminationSignals, handler: @escaping @Sendable (Int32) -> Void) {
-        self.signals = signals
         let queue = DispatchQueue(label: "meetrec.signals")
         for number in signals {
             // The default action must be disabled, or the process would exit before the source fires.
-            signal(number, SIG_IGN)
+            previous.append((number, signal(number, SIG_IGN)))
             let source = DispatchSource.makeSignalSource(signal: number, queue: queue)
             source.setEventHandler { handler(number) }
             source.resume()
@@ -24,6 +23,6 @@ public final class SignalWatcher: @unchecked Sendable {
 
     deinit {
         for source in sources { source.cancel() }
-        for number in signals { signal(number, SIG_DFL) }
+        for (number, handler) in previous { signal(number, handler) }
     }
 }

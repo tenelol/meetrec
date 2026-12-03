@@ -70,8 +70,9 @@ public actor Recorder {
     private var lastCallbacks = 0
     private var lastCallbackChange: SuspendingClock.Instant?
     private var consecutiveRestarts = 0
-    /// Set while no session is open after a device change: (audio lost since, next attempt, why).
-    private var reopening: (since: SuspendingClock.Instant, nextAttempt: SuspendingClock.Instant, reason: String)?
+    /// Set while no session is open after a device change. `silentSince` is when audio last
+    /// arrived (for padding); `deadline` is when to give up, counted from the first attempt.
+    private var reopening: (silentSince: SuspendingClock.Instant, deadline: SuspendingClock.Instant, nextAttempt: SuspendingClock.Instant, reason: String)?
 
     private var framesWritten = 0
     private var paddedFrames = 0
@@ -125,7 +126,7 @@ public actor Recorder {
         state = .recording
         pumpTask = Task { await self.pumpLoop() }
         if deviceChangedWhileStarting {
-            restartSession(reason: "device change", silentSince: clock.now)
+            restartSession(reason: "device change", silentSince: clock.now, stalled: false)
         }
     }
 
@@ -234,15 +235,32 @@ public actor Recorder {
         guard generation == self.generation, session != nil else { return }
         switch state {
         case .starting: deviceChangedWhileStarting = true  // handled once recording
-        case .recording: restartSession(reason: "device change", silentSince: clock.now)
+        case .recording: restartSession(reason: "device change", silentSince: clock.now, stalled: false)
         default: break
         }
     }
 
+    /// Returns once audio arrives. If the devices change meanwhile (a microphone unplugged
+    /// while a permission dialog is open), the session is reopened with the new ones.
     private func waitForAudio() async throws(MeetrecError) {
         let deadline = clock.now.advanced(by: options.startTimeout)
-        while session?.processor.callbacks == 0 {
-            guard clock.now < deadline else { throw .captureDidNotStart }
+        var nextAttempt = clock.now
+        var lastError = MeetrecError.captureDidNotStart
+        while state == .starting {
+            if deviceChangedWhileStarting {
+                deviceChangedWhileStarting = false
+                releaseSession()
+            }
+            if session == nil, clock.now >= nextAttempt {
+                do {
+                    try openSession()
+                } catch {
+                    lastError = error
+                    nextAttempt = clock.now.advanced(by: options.reopenInterval)
+                }
+            }
+            if let session, session.processor.callbacks > 0 { return }
+            guard clock.now < deadline else { throw lastError }
             try? await clock.sleep(for: .milliseconds(10))
         }
     }
@@ -266,14 +284,19 @@ public actor Recorder {
         try drain()
     }
 
-    /// - Parameter silentSince: When audio last arrived; the time from then until the new
+    /// - Parameters:
+    ///   - silentSince: When audio last arrived; the time from then until the new
     ///   session is open is filled with silence so the file stays aligned with real time.
-    private func restartSession(reason: String, silentSince: SuspendingClock.Instant) {
+    ///   - stalled: The restart is because audio stopped arriving. Only these count towards
+    ///     the retry limit; a burst of device-change notifications must not end the recording.
+    private func restartSession(reason: String, silentSince: SuspendingClock.Instant, stalled: Bool) {
         guard interruption == nil, reopening == nil else { return }
-        consecutiveRestarts += 1
-        guard consecutiveRestarts <= options.maxConsecutiveRestarts else {
-            interrupt(.deviceLost("audio stopped arriving after \(options.maxConsecutiveRestarts) attempts to reopen the devices"))
-            return
+        if stalled {
+            consecutiveRestarts += 1
+            guard consecutiveRestarts <= options.maxConsecutiveRestarts else {
+                interrupt(.deviceLost("audio stopped arriving after \(options.maxConsecutiveRestarts) attempts to reopen the devices"))
+                return
+            }
         }
         do {
             try closeSession()
@@ -282,7 +305,8 @@ public actor Recorder {
             interrupt(error)
             return
         }
-        reopening = (since: silentSince, nextAttempt: clock.now, reason: reason)
+        let now = clock.now
+        reopening = (silentSince: silentSince, deadline: now.advanced(by: options.reopenTimeout), nextAttempt: now, reason: reason)
         reopenIfDue()
     }
 
@@ -292,7 +316,7 @@ public actor Recorder {
         do {
             try openSession()
         } catch {
-            if reopening.since.duration(to: clock.now) >= options.reopenTimeout {
+            if clock.now >= reopening.deadline {
                 interrupt(.deviceLost("\(reopening.reason): \(error.message)"))
             } else {
                 self.reopening?.nextAttempt = clock.now.advanced(by: options.reopenInterval)
@@ -301,7 +325,7 @@ public actor Recorder {
         }
         self.reopening = nil
         restarts += 1
-        let gap = reopening.since.duration(to: clock.now)
+        let gap = reopening.silentSince.duration(to: clock.now)
         let gapFrames = Int(Double(gap.components.seconds) * AudioFormats.outputSampleRate
             + Double(gap.components.attoseconds) * 1e-18 * AudioFormats.outputSampleRate)
         do {
@@ -322,7 +346,7 @@ public actor Recorder {
             return
         }
         if let last = lastCallbackChange, last.duration(to: clock.now) > options.stallTimeout {
-            restartSession(reason: "no audio for \(options.stallTimeout)", silentSince: last)
+            restartSession(reason: "no audio for \(options.stallTimeout)", silentSince: last, stalled: true)
         }
     }
 
@@ -345,12 +369,12 @@ public actor Recorder {
         let dropped = processor.droppedFrames
         var missing = dropped - seenDroppedFrames
         seenDroppedFrames = dropped
-        paddedFrames += Int((Double(missing) * AudioFormats.outputSampleRate / processor.sampleRate).rounded())
         while missing > 0 {
             let count = min(missing, Int(readBuffer.frameCapacity))
             destination.update(repeating: 0, count: count * StereoRingBuffer.channels)
             readBuffer.frameLength = AVAudioFrameCount(count)
             for buffer in try converter.convert(readBuffer) { try append(buffer) }
+            paddedFrames += Int((Double(count) * AudioFormats.outputSampleRate / processor.sampleRate).rounded())
             missing -= count
         }
     }

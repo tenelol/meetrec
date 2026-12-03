@@ -294,6 +294,22 @@ import Testing
         #expect(processor.ring.availableFrames == 0)
     }
 
+    /// A buffer can also arrive with a valid pointer but no bytes.
+    @Test func zeroLengthBufferDoesNotDiscardTheOtherSource() {
+        let processor = makeProcessor()
+        feed(processor, streams: [.init(samples: [], channels: 1), .init(samples: [0.25, 0.5], channels: 2)])
+        #expect(readAll(processor.ring) == [0.25, 0.5])
+        #expect(processor.callbacks == 1)
+    }
+
+    /// The recorder treats the first callback as "audio is flowing", so empty cycles must not count.
+    @Test func cycleWithoutAnyFramesIsNotCountedAsAudio() {
+        let processor = makeProcessor()
+        feed(processor, streams: [.init(samples: [], channels: 1), .init(samples: [], channels: 2)])
+        feed(processor, streams: [.init(samples: nil, channels: 1), .init(samples: nil, channels: 2)])
+        #expect(processor.callbacks == 0 && processor.ring.availableFrames == 0)
+    }
+
     @Test func everyMicrophoneStreamIsMixed() {
         let processor = CaptureProcessor(sampleRate: 48_000, layout: .init(microphoneBuffers: 0..<2, systemBuffer: 2))
         feed(processor, streams: [.init(samples: [0.125], channels: 1), .init(samples: [0.25], channels: 1), .init(samples: [0.25, 0], channels: 2)])

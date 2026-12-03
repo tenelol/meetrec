@@ -15,7 +15,7 @@ public final class CoreAudioCaptureSession: CaptureSession, @unchecked Sendable 
         var aggregate = AudioObjectID(kAudioObjectUnknown)
         var ioProc: AudioDeviceIOProcID?
         var running = false
-        var listeners: [(AudioObjectID, AudioObjectPropertyAddress, Unmanaged<Listener>)] = []
+        var listeners: [(AudioObjectID, AudioObjectPropertyAddress, Listener.ID)] = []
         var stopped = false
     }
 
@@ -29,13 +29,32 @@ public final class CoreAudioCaptureSession: CaptureSession, @unchecked Sendable 
     /// Client data of one property listener. Registered with the C function pointer API:
     /// with the block API, Swift hands Core Audio a different block object on removal than
     /// on registration, so the listener would never be removed.
-    private final class Listener: Sendable {
-        let onChange: @Sendable () -> Void
-        init(onChange: @escaping @Sendable () -> Void) { self.onChange = onChange }
+    ///
+    /// The client data is an ID looked up in a table, not an object pointer: Core Audio does
+    /// not promise that a notification already in flight is done when removal returns, and
+    /// a late one then simply finds no entry instead of touching freed memory.
+    private enum Listener {
+        typealias ID = UInt
+        private static let table = Mutex<(next: ID, handlers: [ID: @Sendable () -> Void])>((1, [:]))
+
+        static func register(_ handler: @escaping @Sendable () -> Void) -> ID {
+            table.withLock { table in
+                let id = table.next
+                table.next += 1
+                table.handlers[id] = handler
+                return id
+            }
+        }
+
+        static func unregister(_ id: ID) {
+            table.withLock { _ = $0.handlers.removeValue(forKey: id) }
+        }
+
+        static func clientData(_ id: ID) -> UnsafeMutableRawPointer? { UnsafeMutableRawPointer(bitPattern: id) }
 
         static let proc: AudioObjectPropertyListenerProc = { _, _, _, clientData in
-            guard let clientData else { return noErr }
-            Unmanaged<Listener>.fromOpaque(clientData).takeUnretainedValue().onChange()
+            let handler = table.withLock { $0.handlers[ID(bitPattern: clientData)] }
+            handler?()
             return noErr
         }
     }
@@ -168,13 +187,13 @@ public final class CoreAudioCaptureSession: CaptureSession, @unchecked Sendable 
     /// Without working listeners a device change would go unnoticed, so failure is an error.
     private func listen(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector, _ shouldReport: @escaping @Sendable () -> Bool) throws(MeetrecError) {
         var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-        let listener = Unmanaged.passRetained(Listener { [weak self] in
+        let listener = Listener.register { [weak self] in
             guard let self, shouldReport() else { return }
             if !self.changeReported.exchange(true, ordering: .relaxed) { self.onDeviceChange() }
-        })
-        let status = AudioObjectAddPropertyListener(object, &address, Listener.proc, listener.toOpaque())
+        }
+        let status = AudioObjectAddPropertyListener(object, &address, Listener.proc, Listener.clientData(listener))
         guard status == noErr else {
-            listener.release()
+            Listener.unregister(listener)
             throw .coreAudio(operation: "watch for device changes", status: status)
         }
         withResources { $0.listeners.append((object, address, listener)) }
@@ -192,10 +211,8 @@ public final class CoreAudioCaptureSession: CaptureSession, @unchecked Sendable 
         }
         for (object, address, listener) in resources.listeners {
             var address = address
-            AudioObjectRemovePropertyListener(object, &address, Listener.proc, listener.toOpaque())
-            // Core Audio does not promise that a notification already in flight has finished
-            // when removal returns, so the client data outlives it by a safe margin.
-            DispatchQueue.global().asyncAfter(deadline: .now() + 5) { listener.release() }
+            AudioObjectRemovePropertyListener(object, &address, Listener.proc, Listener.clientData(listener))
+            Listener.unregister(listener)
         }
         resources.listeners = []
         if resources.aggregate != kAudioObjectUnknown {

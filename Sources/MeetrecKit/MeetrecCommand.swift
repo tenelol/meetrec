@@ -114,11 +114,12 @@ enum RecordingRun {
         let watcher = SignalWatcher { number in
             let count = signals.withLock { $0.append(number); return $0.count }
             if count == 2 {
-                Console.line("Still finalizing the recording, please wait... (repeat to quit without finalizing)")
+                Console.line("Stopping, please wait... (repeat to quit immediately without finalizing)")
             } else if count > 2 {
                 // Escape hatch if finalizing hangs; the fragments already on disk stay playable.
                 Console.line("Quit without finalizing.")
-                exit(128 + number)
+                // _exit: audio and encoder threads are still running, so no atexit handlers.
+                _exit(128 + number)
             }
             continuation.yield(.signal(number))
         }

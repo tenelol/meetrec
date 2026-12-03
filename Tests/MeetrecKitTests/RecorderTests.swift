@@ -209,25 +209,60 @@ import Testing
         #expect(await recorder.state == .failed)
     }
 
-    @Test func deviceChangeWhileStartingIsHandledOnceRecording() async throws {
-        let first = FakeSession()
+    /// E.g. the microphone is unplugged while the permission dialog is open: the dead
+    /// session never delivers audio, so the start must move to the new device by itself.
+    @Test func deviceChangeWhileStartingReopensWithoutWaitingForTheOldDevice() async throws {
+        let first = FakeSession()  // never delivers audio
         let second = FakeSession(sampleRate: 16_000)
-        let capture = FakeCapture([.success(first), .success(second)])
+        let capture = FakeCapture([.success(first), .failure(.noInputDevice), .success(second)])
         let sink = FakeSink()
         let recorder = Recorder(options: Self.patientOptions(), captureFactory: capture.factory, makeSink: sink.factory)
         let starting = Task { try await recorder.start() }
         #expect(await eventually { await recorder.state == .starting && capture.opened.count == 1 })
-        // E.g. a Bluetooth headset switching profile while the permission dialog is open.
         capture.triggerDeviceChange()
-        try await Task.sleep(for: .milliseconds(20))
-        #expect(capture.opened.count == 1)
-        first.deliver(frames: 480)
-        try await starting.value
+        // The first attempt to reopen fails (no default input yet); the next one succeeds.
         #expect(await eventually { capture.opened.count == 2 })
         #expect(first.stopCount == 1)
+        #expect(sink.created == 0)
         second.deliver(frames: 1600)
+        try await starting.value
+        #expect(await recorder.state == .recording)
         let summary = try await recorder.stop().get()
-        #expect(summary.deviceRestarts == 1 && summary.interruption == nil)
+        #expect(summary.interruption == nil && second.stopCount == 1)
+        #expect(abs(summary.duration - 0.1) < 0.005)
+    }
+
+    /// The time to give up reopening counts from the first attempt, not from when audio
+    /// was last heard (which, after a stall, is already `stallTimeout` in the past).
+    @Test func reopenDeadlineIsNotShortenedByTheStallThatTriggeredIt() async throws {
+        var options = Self.fastOptions()
+        options.stallTimeout = .milliseconds(80)
+        options.reopenTimeout = .milliseconds(60)  // shorter than the stall on purpose
+        options.reopenInterval = .milliseconds(10)
+        let replacement = FakeSession()
+        let (recorder, capture, _) = try await Self.started(
+            sessions: [.success(FakeSession()), .failure(.noInputDevice), .success(replacement)], options: options)
+        #expect(await eventually { capture.opened.count == 2 })
+        replacement.deliver(frames: 480)
+        let summary = try await recorder.stop().get()
+        #expect(summary.interruption == nil && summary.deviceRestarts == 1)
+        #expect(summary.paddedSeconds >= 0.08)
+    }
+
+    /// A Bluetooth headset connecting fires several notifications in a row; that is not a
+    /// failing device and must not use up the retry limit.
+    @Test func burstOfDeviceChangesDoesNotEndTheRecording() async throws {
+        var options = Self.fastOptions()
+        options.maxConsecutiveRestarts = 2
+        let sessions = (0..<6).map { _ in FakeSession() }
+        let (recorder, capture, _) = try await Self.started(sessions: sessions.map { .success($0) }, options: options)
+        for expected in 2...6 {
+            capture.triggerDeviceChange()
+            #expect(await eventually { capture.opened.count == expected })
+        }
+        sessions[5].deliver(frames: 480)
+        let summary = try await recorder.stop().get()
+        #expect(summary.interruption == nil && summary.deviceRestarts == 5)
     }
 
     @Test func lateNotificationFromAReplacedSessionIsIgnored() async throws {
