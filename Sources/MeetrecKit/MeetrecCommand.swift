@@ -55,6 +55,10 @@ enum Console {
         line("Fix: \(error.hint)")
     }
 
+    static func decibels(_ peak: Float) -> String {
+        peak > 0 ? String(format: "%.1f dBFS", 20 * log10(Double(peak))) : "silent"
+    }
+
     static func elapsed(_ seconds: Double) -> String {
         let total = max(0, Int(seconds))
         return String(format: "%02d:%02d:%02d", total / 3600, total / 60 % 60, total % 60)
@@ -141,6 +145,7 @@ enum RecordingRun {
     }
 
     private static func report(_ summary: Recorder.Summary, url: URL) -> Int32 {
+        Console.line("Peak levels: system \(Console.decibels(summary.systemPeak)), microphone \(Console.decibels(summary.microphonePeak))")
         if summary.systemPeak == 0 {
             Console.line("Warning: system audio was completely silent. If something was playing, allow your terminal app in "
                 + "System Settings > Privacy & Security > Screen & System Audio Recording (System Audio Recording Only).")

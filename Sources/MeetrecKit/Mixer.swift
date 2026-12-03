@@ -43,7 +43,8 @@ public enum Mixer {
     @inline(__always)
     public static func softClip(_ sample: Float) -> Float {
         let magnitude = abs(sample)
-        guard magnitude > clipKnee else { return sample }
+        // Written so that NaN (which fails every comparison) does not take the fast path.
+        if magnitude <= clipKnee { return sample }
         // NaN/inf would otherwise poison the encoder; treat them as full scale.
         guard magnitude.isFinite else { return sample.isNaN ? 0 : (sample > 0 ? 0.999 : -0.999) }
         let headroom = 1 - clipKnee

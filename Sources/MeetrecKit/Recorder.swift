@@ -110,7 +110,7 @@ public actor Recorder {
     /// Called when the capture devices change; reopens capture and keeps writing the same file.
     public func handleDeviceChange() {
         guard state == .recording else { return }
-        restartSession(reason: "device change")
+        restartSession(reason: "device change", silentSince: clock.now)
     }
 
     // MARK: - Lifecycle
@@ -120,6 +120,7 @@ public actor Recorder {
         state = .stopping
         let pump = pumpTask
         pumpTask = nil
+        pump?.cancel()  // wakes it from its sleep; it exits on the state change
         await pump?.value
 
         guard wasRecording else {
@@ -227,14 +228,15 @@ public actor Recorder {
         try drain()
     }
 
-    private func restartSession(reason: String) {
+    /// - Parameter silentSince: When audio last arrived; the time from then until the new
+    ///   session is open is filled with silence so the file stays aligned with real time.
+    private func restartSession(reason: String, silentSince: SuspendingClock.Instant) {
         guard interruption == nil else { return }
         consecutiveRestarts += 1
         guard consecutiveRestarts <= options.maxConsecutiveRestarts else {
             interrupt(.deviceLost("audio stopped arriving after \(options.maxConsecutiveRestarts) attempts to reopen the devices"))
             return
         }
-        let stoppedAt = clock.now
         do {
             try closeSession()
             try flushConverter()
@@ -250,7 +252,7 @@ public actor Recorder {
         }
         restarts += 1
         // Keep the file's timeline aligned with wall time across the switch.
-        let gap = stoppedAt.duration(to: clock.now)
+        let gap = silentSince.duration(to: clock.now)
         let gapFrames = Int(Double(gap.components.seconds) * AudioFormats.outputSampleRate
             + Double(gap.components.attoseconds) * 1e-18 * AudioFormats.outputSampleRate)
         do {
@@ -270,7 +272,7 @@ public actor Recorder {
             return
         }
         if let last = lastCallbackChange, last.duration(to: clock.now) > options.stallTimeout {
-            restartSession(reason: "no audio for \(options.stallTimeout)")
+            restartSession(reason: "no audio for \(options.stallTimeout)", silentSince: last)
         }
     }
 
