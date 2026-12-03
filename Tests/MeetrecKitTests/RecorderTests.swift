@@ -232,6 +232,24 @@ import Testing
         #expect(abs(summary.duration - 0.1) < 0.005)
     }
 
+    /// After a failed attempt the device opens again but stays silent: the error must
+    /// describe that, not the earlier failed attempt.
+    @Test func startTimeoutAfterReopeningReportsTheCurrentProblem() async {
+        var options = Self.fastOptions()
+        options.startTimeout = .milliseconds(400)
+        let capture = FakeCapture([.success(FakeSession()), .failure(.noInputDevice), .success(FakeSession())])
+        let sink = FakeSink()
+        let recorder = Recorder(options: options, captureFactory: capture.factory, makeSink: sink.factory)
+        let starting = Task { () -> MeetrecError? in
+            do throws(MeetrecError) { try await recorder.start(); return nil } catch { return error }
+        }
+        #expect(await eventually { capture.opened.count == 1 })
+        capture.triggerDeviceChange()
+        #expect(await starting.value == .captureDidNotStart)
+        #expect(capture.opened.count == 2 && capture.opened.allSatisfy { $0.stopCount == 1 })
+        #expect(sink.created == 0)
+    }
+
     /// The time to give up reopening counts from the first attempt, not from when audio
     /// was last heard (which, after a stall, is already `stallTimeout` in the past).
     @Test func reopenDeadlineIsNotShortenedByTheStallThatTriggeredIt() async throws {

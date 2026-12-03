@@ -125,9 +125,6 @@ public actor Recorder {
         }
         state = .recording
         pumpTask = Task { await self.pumpLoop() }
-        if deviceChangedWhileStarting {
-            restartSession(reason: "device change", silentSince: clock.now, stalled: false)
-        }
     }
 
     /// Stops and finalizes the file. Safe to call any number of times, concurrently or not;
@@ -234,7 +231,7 @@ public actor Recorder {
     private func handleDeviceChange(generation: Int) {
         guard generation == self.generation, session != nil else { return }
         switch state {
-        case .starting: deviceChangedWhileStarting = true  // handled once recording
+        case .starting: deviceChangedWhileStarting = true  // picked up by waitForAudio()
         case .recording: restartSession(reason: "device change", silentSince: clock.now, stalled: false)
         default: break
         }
@@ -254,6 +251,7 @@ public actor Recorder {
             if session == nil, clock.now >= nextAttempt {
                 do {
                     try openSession()
+                    lastError = .captureDidNotStart  // open again; only audio is missing now
                 } catch {
                     lastError = error
                     nextAttempt = clock.now.advanced(by: options.reopenInterval)
