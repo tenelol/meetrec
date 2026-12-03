@@ -7,13 +7,14 @@ import Synchronization
 /// Everything is preallocated, so `process` never allocates, locks or does I/O.
 /// Statistics are exposed through atomics for the non-real-time side.
 public final class CaptureProcessor: @unchecked Sendable {
-    /// Positions of the two sources in the IO proc's input buffer list.
+    /// Positions of the sources in the IO proc's input buffer list. A microphone device
+    /// can expose several streams; all of them are mixed.
     public struct Layout: Sendable, Equatable {
-        public var microphoneBuffer: Int
+        public var microphoneBuffers: Range<Int>
         public var systemBuffer: Int
 
-        public init(microphoneBuffer: Int, systemBuffer: Int) {
-            self.microphoneBuffer = microphoneBuffer
+        public init(microphoneBuffers: Range<Int>, systemBuffer: Int) {
+            self.microphoneBuffers = microphoneBuffers
             self.systemBuffer = systemBuffer
         }
     }
@@ -60,51 +61,59 @@ public final class CaptureProcessor: @unchecked Sendable {
     /// Real-time entry point. `sampleTime` is the input timestamp's sample time, if valid.
     public func process(_ input: UnsafePointer<AudioBufferList>, sampleTime: Double?) {
         let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
-        guard layout.microphoneBuffer < buffers.count, layout.systemBuffer < buffers.count else { return }
-        let microphone = buffers[layout.microphoneBuffer]
-        let system = buffers[layout.systemBuffer]
-        let microphoneChannels = Int(microphone.mNumberChannels)
-        let systemChannels = Int(system.mNumberChannels)
-        guard microphoneChannels > 0, systemChannels > 0 else { return }
+        guard layout.systemBuffer < buffers.count, layout.microphoneBuffers.upperBound <= buffers.count else { return }
 
-        let microphoneFrames = Int(microphone.mDataByteSize) / (MemoryLayout<Float>.size * microphoneChannels)
-        let systemFrames = Int(system.mDataByteSize) / (MemoryLayout<Float>.size * systemChannels)
-        let frames = min(microphoneFrames, systemFrames)
+        // A buffer without data (a sub-device dropped out) counts as silence and must not
+        // shorten the cycle, so the frame count comes from the buffers that carry data.
+        var frames = Self.frameCount(buffers[layout.systemBuffer])
+        for index in layout.microphoneBuffers { frames = min(frames, Self.frameCount(buffers[index])) }
+        guard frames != Int.max else { return }
 
         if let sampleTime {
             let missing = TimelineGap.missingFrames(expected: expectedSampleTime, actual: sampleTime, maxFrames: maxGapFrames)
             if missing > 0 {
+                // What does not fit is counted as dropped; the writer pads that part.
                 let stored = ring.writeSilence(count: missing)
-                paddedFrameCount.add(missing, ordering: .relaxed)
+                paddedFrameCount.add(stored, ordering: .relaxed)
                 if stored < missing { droppedFrameCount.add(missing - stored, ordering: .releasing) }
             }
             expectedSampleTime = sampleTime + Double(frames)
+        } else if let expected = expectedSampleTime {
+            // No valid timestamp for this cycle: assume it was contiguous.
+            expectedSampleTime = expected + Double(frames)
         }
         callbackCount.add(1, ordering: .relaxed)
-
-        // A buffer can be nil when a sub-device dropped out; treat it as silence.
-        let microphoneData = microphone.mData?.assumingMemoryBound(to: Float.self)
-        let systemData = system.mData?.assumingMemoryBound(to: Float.self)
 
         var offset = 0
         while offset < frames {
             let count = min(chunkFrames, frames - offset)
             scratch.update(repeating: 0, count: count * StereoRingBuffer.channels)
-            if let systemData {
-                let source = systemData + offset * systemChannels
-                updatePeak(systemPeakBits, Mixer.peak(source, count: count * systemChannels))
-                Mixer.accumulate(source, channels: systemChannels, frames: count, into: scratch)
-            }
-            if let microphoneData {
-                let source = microphoneData + offset * microphoneChannels
-                updatePeak(microphonePeakBits, Mixer.peak(source, count: count * microphoneChannels))
-                Mixer.accumulate(source, channels: microphoneChannels, frames: count, into: scratch)
+            mix(buffers[layout.systemBuffer], offset: offset, frames: count, peak: systemPeakBits)
+            for index in layout.microphoneBuffers {
+                mix(buffers[index], offset: offset, frames: count, peak: microphonePeakBits)
             }
             Mixer.softClip(scratch, count: count * StereoRingBuffer.channels)
             let stored = ring.write(scratch, count: count)
             if stored < count { droppedFrameCount.add(count - stored, ordering: .releasing) }
             offset += count
         }
+    }
+
+    /// Frames in a buffer, or `Int.max` when it carries no data.
+    @inline(__always)
+    private static func frameCount(_ buffer: AudioBuffer) -> Int {
+        let channels = Int(buffer.mNumberChannels)
+        guard buffer.mData != nil, channels > 0 else { return .max }
+        return Int(buffer.mDataByteSize) / (MemoryLayout<Float>.size * channels)
+    }
+
+    @inline(__always)
+    private func mix(_ buffer: AudioBuffer, offset: Int, frames: Int, peak: borrowing Atomic<UInt32>) {
+        let channels = Int(buffer.mNumberChannels)
+        guard channels > 0, let data = buffer.mData?.assumingMemoryBound(to: Float.self) else { return }
+        let source = data + offset * channels
+        updatePeak(peak, Mixer.peak(source, channels: channels, frames: frames))
+        Mixer.accumulate(source, channels: channels, frames: frames, into: scratch)
     }
 
     @inline(__always)

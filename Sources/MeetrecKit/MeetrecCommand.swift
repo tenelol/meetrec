@@ -41,13 +41,26 @@ enum Console {
     static let isTerminal = isatty(STDERR_FILENO) == 1
 
     static func line(_ text: String = "") {
-        FileHandle.standardError.write(Data((text + "\n").utf8))
+        write(text + "\n")
     }
 
     /// Rewrites the current line; only meaningful on a terminal.
     static func status(_ text: String) {
         guard isTerminal else { return }
-        FileHandle.standardError.write(Data(("\r\u{1B}[2K" + text).utf8))
+        write("\r\u{1B}[2K" + text)
+    }
+
+    /// Best effort: stderr may be gone (closed terminal after SIGHUP, broken pipe), and
+    /// that must never stop the recording from being finalized. `FileHandle.write(_:)`
+    /// raises an Objective-C exception in that case, so this uses write(2) directly.
+    private static func write(_ text: String) {
+        var bytes = Array(text.utf8)[...]
+        while !bytes.isEmpty {
+            let written = bytes.withUnsafeBytes { Darwin.write(STDERR_FILENO, $0.baseAddress, $0.count) }
+            if written < 0 && errno == EINTR { continue }
+            guard written > 0 else { return }
+            bytes = bytes.dropFirst(written)
+        }
     }
 
     static func error(_ error: MeetrecError) {
@@ -78,33 +91,46 @@ enum RecordingRun {
         try await Permissions.ensureMicrophoneAccess(onPrompt: {
             Console.line("Requesting microphone permission. Please allow it in the dialog...")
         })
-        let url = try OutputLocation.uniqueFileURL(in: directory, date: Date())
-        let sink = try AssetWriterSink(url: url)
 
         let (events, continuation) = AsyncStream.makeStream(of: Event.self)
         var options = Recorder.Options()
         // Long enough to answer the system audio permission dialog on first use.
         options.startTimeout = .seconds(60)
+        // The file is created when audio starts flowing, so its name is the real start time
+        // and nothing is left behind if the start fails.
+        let output = Mutex<URL?>(nil)
         let recorder = Recorder(
-            sink: sink,
             options: options,
             captureFactory: CoreAudioCaptureSession.open,
+            makeSink: { () throws(MeetrecError) in
+                let url = try OutputLocation.uniqueFileURL(in: directory, date: Date())
+                let sink = try AssetWriterSink(url: url)
+                output.withLock { $0 = url }
+                return sink
+            },
             onInterruption: { _ in continuation.yield(.interrupted) }
         )
-        let signalCount = Atomic<Int>(0)
+        let signals = Mutex<[Int32]>([])
         let watcher = SignalWatcher { number in
-            if signalCount.add(1, ordering: .relaxed).newValue > 1 {
-                Console.line("Still finalizing the recording, please wait...")
+            let count = signals.withLock { $0.append(number); return $0.count }
+            if count == 2 {
+                Console.line("Still finalizing the recording, please wait... (repeat to quit without finalizing)")
+            } else if count > 2 {
+                // Escape hatch if finalizing hangs; the fragments already on disk stay playable.
+                Console.line("Quit without finalizing.")
+                exit(128 + number)
             }
             continuation.yield(.signal(number))
         }
         defer { withExtendedLifetime(watcher) {} }
 
         let firstEvent = Task { await events.first { _ in true } }
-        // A stop request while still starting (e.g. during a permission dialog) cancels the start.
+        // A stop request before recording has begun (e.g. during a permission dialog)
+        // cancels the start; start() then throws .nothingRecorded.
         let earlyStop = Task {
             _ = await firstEvent.value
-            if await recorder.state == .starting { _ = await recorder.stop() }
+            let state = await recorder.state
+            if state == .idle || state == .starting { _ = await recorder.stop() }
         }
         let slowStartHint = Task {
             try await Task.sleep(for: .seconds(2))
@@ -116,12 +142,13 @@ enum RecordingRun {
         } catch {
             slowStartHint.cancel()
             earlyStop.cancel()
-            if signalCount.load(ordering: .relaxed) > 0 {
+            if error == .nothingRecorded, let number = signals.withLock({ $0.first }) {
                 Console.line("Cancelled before recording started. Nothing was saved.")
-                return 130
+                return 128 + number
             }
             throw error
         }
+        guard let url = output.withLock({ $0 }) else { throw .nothingRecorded }
 
         Console.line("Recording system audio and microphone...")
         Console.line("Output: \(url.path)")
@@ -140,8 +167,17 @@ enum RecordingRun {
         if Console.isTerminal { Console.line() }
         Console.line("Finalizing recording...")
 
-        let summary = try await recorder.stop().get()
-        return report(summary, url: url)
+        switch await recorder.stop() {
+        case .success(let summary):
+            return report(summary, url: url)
+        case .failure(let error):
+            Console.error(error)
+            // The writer failed, but the fragments written before the failure may still play.
+            if FileManager.default.fileExists(atPath: url.path) {
+                Console.line("A partial recording may remain at: \(url.path)")
+            }
+            return error.exitCode
+        }
     }
 
     private static func report(_ summary: Recorder.Summary, url: URL) -> Int32 {

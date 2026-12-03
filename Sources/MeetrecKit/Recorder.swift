@@ -11,6 +11,9 @@ public protocol CaptureSession: AnyObject, Sendable {
 /// session's devices change and the recorder should reopen it.
 public typealias CaptureFactory = @Sendable (_ onDeviceChange: @escaping @Sendable () -> Void) throws(MeetrecError) -> any CaptureSession
 
+/// Creates the output file. Called once, when audio is actually flowing.
+public typealias SinkFactory = @Sendable () throws(MeetrecError) -> any AudioSink
+
 /// Owns the recording lifecycle: starting capture, moving audio from the real-time ring to
 /// the file, reopening capture after device changes, and finalizing exactly once.
 public actor Recorder {
@@ -30,28 +33,45 @@ public actor Recorder {
     }
 
     public struct Options: Sendable {
+        /// How long `start()` waits for the first audio (covers permission dialogs).
         public var startTimeout: Duration = .seconds(3)
+        /// Silence from the device for this long means it stalled and is reopened.
         public var stallTimeout: Duration = .seconds(2)
         public var pumpInterval: Duration = .milliseconds(50)
         public var maxConsecutiveRestarts = 3
+        /// How long to keep retrying when no device can be opened after a change. Unplugging
+        /// a microphone is reported before macOS has picked the next default input.
+        public var reopenTimeout: Duration = .seconds(5)
+        public var reopenInterval: Duration = .milliseconds(250)
         public init() {}
     }
+
+    // The recorder blocks briefly on Core Audio and the encoder, so it runs on its own
+    // queue instead of Swift's cooperative thread pool.
+    private let queue = DispatchSerialQueue(label: "meetrec.recorder")
+    public nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
 
     public private(set) var state: State = .idle
 
     private let captureFactory: CaptureFactory
-    private let sink: any AudioSink
+    private let makeSink: SinkFactory
     private let options: Options
     private let onInterruption: @Sendable (MeetrecError) -> Void
     private let clock = SuspendingClock()
 
+    private var sink: (any AudioSink)?
     private var session: (any CaptureSession)?
+    /// Identifies the current session so that late notifications from an old one are ignored.
+    private var generation = 0
+    private var deviceChangedWhileStarting = false
     private var converter: RateConverter?
     private var readBuffer: AVAudioPCMBuffer?
     private var seenDroppedFrames = 0
     private var lastCallbacks = 0
     private var lastCallbackChange: SuspendingClock.Instant?
     private var consecutiveRestarts = 0
+    /// Set while no session is open after a device change: (audio lost since, next attempt, why).
+    private var reopening: (since: SuspendingClock.Instant, nextAttempt: SuspendingClock.Instant, reason: String)?
 
     private var framesWritten = 0
     private var paddedFrames = 0
@@ -64,38 +84,44 @@ public actor Recorder {
     private var stopTask: Task<Result<Summary, MeetrecError>, Never>?
 
     public init(
-        sink: any AudioSink,
         options: Options = Options(),
         captureFactory: @escaping CaptureFactory,
+        makeSink: @escaping SinkFactory,
         onInterruption: @escaping @Sendable (MeetrecError) -> Void = { _ in }
     ) {
-        self.sink = sink
         self.options = options
         self.captureFactory = captureFactory
+        self.makeSink = makeSink
         self.onInterruption = onInterruption
     }
 
     /// Seconds of audio written to the file so far.
     public var recordedSeconds: Double { Double(framesWritten) / AudioFormats.outputSampleRate }
 
-    /// Opens the devices and waits until audio actually flows. On failure everything
-    /// opened so far is released and the output file is removed.
+    /// Opens the devices, waits until audio actually flows, then creates the output file.
+    /// On failure everything opened so far is released and no file is left behind.
+    /// Throws `.nothingRecorded` when `stop()` was requested before or during the start.
     public func start() async throws(MeetrecError) {
-        guard state == .idle else { return }
+        guard state == .idle else { throw .nothingRecorded }
         state = .starting
-        do {
+        do throws(MeetrecError) {
             try openSession()
             try await waitForAudio()
+            // stop() ran while we were waiting and already released everything.
+            guard state == .starting else { throw .nothingRecorded }
+            sink = try makeSink()
         } catch {
-            releaseSession()
-            sink.cancel()
-            state = .failed
+            if state == .starting {
+                releaseSession()
+                state = .failed
+            }
             throw error
         }
-        // stop() ran while we were waiting and already released everything.
-        guard state == .starting else { throw .nothingRecorded }
         state = .recording
         pumpTask = Task { await self.pumpLoop() }
+        if deviceChangedWhileStarting {
+            restartSession(reason: "device change", silentSince: clock.now)
+        }
     }
 
     /// Stops and finalizes the file. Safe to call any number of times, concurrently or not;
@@ -105,12 +131,6 @@ public actor Recorder {
         let task = Task { await self.finalize() }
         stopTask = task
         return await task.value
-    }
-
-    /// Called when the capture devices change; reopens capture and keeps writing the same file.
-    public func handleDeviceChange() {
-        guard state == .recording else { return }
-        restartSession(reason: "device change", silentSince: clock.now)
     }
 
     // MARK: - Lifecycle
@@ -123,9 +143,8 @@ public actor Recorder {
         pump?.cancel()  // wakes it from its sleep; it exits on the state change
         await pump?.value
 
-        guard wasRecording else {
+        guard wasRecording, let sink else {
             releaseSession()
-            sink.cancel()
             state = .finished
             return .failure(.nothingRecorded)
         }
@@ -160,13 +179,13 @@ public actor Recorder {
     }
 
     private func pumpLoop() async {
-        while state == .recording {
+        while state == .recording, interruption == nil {
             do {
                 try drain()
                 try checkForStall()
+                reopenIfDue()
             } catch {
                 interrupt(error)
-                return
             }
             try? await clock.sleep(for: options.pumpInterval)
         }
@@ -176,6 +195,7 @@ public actor Recorder {
     private func interrupt(_ error: MeetrecError) {
         guard interruption == nil else { return }
         interruption = error
+        reopening = nil
         // Release the devices now; the audio already captured is still drained by stop().
         session?.stop()
         onInterruption(error)
@@ -184,8 +204,10 @@ public actor Recorder {
     // MARK: - Capture sessions
 
     private func openSession() throws(MeetrecError) {
+        generation += 1
+        let generation = generation
         let session = try captureFactory { [weak self] in
-            Task { await self?.handleDeviceChange() }
+            Task { await self?.handleDeviceChange(generation: generation) }
         }
         let rate = session.processor.sampleRate
         do {
@@ -199,6 +221,17 @@ public actor Recorder {
         seenDroppedFrames = 0
         lastCallbacks = 0
         lastCallbackChange = clock.now
+    }
+
+    /// The capture devices of session `generation` changed: reopen capture and keep
+    /// writing the same file.
+    private func handleDeviceChange(generation: Int) {
+        guard generation == self.generation, session != nil else { return }
+        switch state {
+        case .starting: deviceChangedWhileStarting = true  // handled once recording
+        case .recording: restartSession(reason: "device change", silentSince: clock.now)
+        default: break
+        }
     }
 
     private func waitForAudio() async throws(MeetrecError) {
@@ -231,7 +264,7 @@ public actor Recorder {
     /// - Parameter silentSince: When audio last arrived; the time from then until the new
     ///   session is open is filled with silence so the file stays aligned with real time.
     private func restartSession(reason: String, silentSince: SuspendingClock.Instant) {
-        guard interruption == nil else { return }
+        guard interruption == nil, reopening == nil else { return }
         consecutiveRestarts += 1
         guard consecutiveRestarts <= options.maxConsecutiveRestarts else {
             interrupt(.deviceLost("audio stopped arriving after \(options.maxConsecutiveRestarts) attempts to reopen the devices"))
@@ -244,19 +277,31 @@ public actor Recorder {
             interrupt(error)
             return
         }
+        reopening = (since: silentSince, nextAttempt: clock.now, reason: reason)
+        reopenIfDue()
+    }
+
+    /// Tries to open a new session; keeps retrying on later pump ticks until `reopenTimeout`.
+    private func reopenIfDue() {
+        guard let reopening, interruption == nil, clock.now >= reopening.nextAttempt else { return }
         do {
             try openSession()
         } catch {
-            interrupt(.deviceLost("\(reason): \(error.message)"))
+            if reopening.since.duration(to: clock.now) >= options.reopenTimeout {
+                interrupt(.deviceLost("\(reopening.reason): \(error.message)"))
+            } else {
+                self.reopening?.nextAttempt = clock.now.advanced(by: options.reopenInterval)
+            }
             return
         }
+        self.reopening = nil
         restarts += 1
-        // Keep the file's timeline aligned with wall time across the switch.
-        let gap = silentSince.duration(to: clock.now)
+        let gap = reopening.since.duration(to: clock.now)
         let gapFrames = Int(Double(gap.components.seconds) * AudioFormats.outputSampleRate
             + Double(gap.components.attoseconds) * 1e-18 * AudioFormats.outputSampleRate)
         do {
-            try writeSilence(frames: gapFrames)
+            // The previous converter was flushed, so this silence follows its audio exactly.
+            try appendSilence(frames: gapFrames)
         } catch {
             interrupt(error)
         }
@@ -290,11 +335,18 @@ public actor Recorder {
             for buffer in try converter.convert(readBuffer) { try append(buffer) }
         }
         // Frames the ring could not hold are replaced by silence so the timeline stays intact.
+        // They go through the converter like the audio around them. (Their exact position
+        // within the up-to-10 s backlog is not tracked; they are placed after it.)
         let dropped = processor.droppedFrames
-        if dropped > seenDroppedFrames {
-            let missing = Double(dropped - seenDroppedFrames) * AudioFormats.outputSampleRate / processor.sampleRate
-            seenDroppedFrames = dropped
-            try writeSilence(frames: Int(missing.rounded()))
+        var missing = dropped - seenDroppedFrames
+        seenDroppedFrames = dropped
+        paddedFrames += Int((Double(missing) * AudioFormats.outputSampleRate / processor.sampleRate).rounded())
+        while missing > 0 {
+            let count = min(missing, Int(readBuffer.frameCapacity))
+            destination.update(repeating: 0, count: count * StereoRingBuffer.channels)
+            readBuffer.frameLength = AVAudioFrameCount(count)
+            for buffer in try converter.convert(readBuffer) { try append(buffer) }
+            missing -= count
         }
     }
 
@@ -304,7 +356,8 @@ public actor Recorder {
         for buffer in try converter.finish() { try append(buffer) }
     }
 
-    private func writeSilence(frames: Int) throws(MeetrecError) {
+    /// Appends silence at the output rate.
+    private func appendSilence(frames: Int) throws(MeetrecError) {
         var remaining = frames
         let format = AudioFormats.stereo(sampleRate: AudioFormats.outputSampleRate)
         while remaining > 0 {
@@ -313,16 +366,16 @@ public actor Recorder {
                 throw .writerFailed("cannot allocate silence buffer")
             }
             buffer.frameLength = AVAudioFrameCount(count)
-            buffer.floatChannelData![0].update(repeating: 0, count: count * 2)
+            buffer.floatChannelData![0].update(repeating: 0, count: count * StereoRingBuffer.channels)
             try append(buffer)
+            paddedFrames += count
             remaining -= count
         }
-        paddedFrames += frames
     }
 
     private func append(_ buffer: AVAudioPCMBuffer) throws(MeetrecError) {
+        guard let sink else { return }
         try sink.append(buffer)
         framesWritten += Int(buffer.frameLength)
     }
 }
-

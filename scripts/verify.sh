@@ -93,6 +93,32 @@ report=$("$analyze" "$(newest "$dir")" 2>&1) || true
 echo "$report" | grep -E '^duration|rror' || true
 check "SIGKILL: fragments written so far still decode (>= 5 s of 12 s)" "between $(field "$(grep '^duration' <<<"$report")" duration_s:) 5 12.5"
 
+section "Losing stderr and signals right at launch"
+# The reader of stderr exits after one line, so later writes fail with EPIPE (as after a
+# closed terminal). The recording must still be finalized.
+dir="$out/brokenpipe"; rm -rf "$dir"
+"$bin" "$dir" 2> >(head -1 >/dev/null) &
+pid=$!
+sleep 3
+kill -INT "$pid"; status=0; wait "$pid" || status=$?
+report=$("$analyze" "$(newest "$dir")")
+check "broken stderr: exit 0 and finalized (~3 s)" "[[ $status == 0 ]] && between $(field "$(grep '^duration' <<<"$report")" duration_s:) 2.0 3.3"
+check "broken stderr: file has a regular (non-fragmented) header" "! grep -q moof '$(newest "$dir")'"
+
+dir="$out/atlaunch"; rm -rf "$dir"
+began=$(date +%s.%N)
+"$bin" "$dir" 2>"$out/last.log" &
+pid=$!
+kill -TERM "$pid"; status=0; wait "$pid" || status=$?
+took=$(echo "$(date +%s.%N) - $began" | bc)
+cat "$out/last.log"; echo "status $status after ${took}s"
+check "signal at launch: exits within 3 s" "between $took 0 3"
+if [[ -n "$(newest "$dir")" ]]; then
+    check "signal at launch: saved file decodes, exit 0" "[[ $status == 0 ]] && '$analyze' '$(newest "$dir")' >/dev/null"
+else
+    check "signal at launch: reports cancellation with 128+SIGTERM" "[[ $status == 143 ]] && grep -q 'Nothing was saved' '$out/last.log'"
+fi
+
 section "Repeated recordings and paths with spaces / Japanese"
 dir="$out/会議 録音/2026年"; rm -rf "$out/会議 録音"
 ok=1

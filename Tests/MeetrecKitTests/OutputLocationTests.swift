@@ -113,6 +113,27 @@ import Testing
         #expect(try Data(contentsOf: first).isEmpty)
     }
 
+    /// A link whose target is missing still occupies the name; writing "through" it must not happen.
+    @Test func danglingSymbolicLinkCountsAsExisting() throws {
+        let directory = try makeTemporaryDirectory()
+        let date = Date(timeIntervalSince1970: 1_796_285_400)
+        let utc = TimeZone(identifier: "UTC")!
+        let link = directory.appendingPathComponent("2026-12-03_08-10-00.m4a")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: directory.appendingPathComponent("missing-target"))
+        #expect(!FileManager.default.fileExists(atPath: link.path))
+        let url = try OutputLocation.uniqueFileURL(in: directory, date: date, timeZone: utc)
+        #expect(url.lastPathComponent == "2026-12-03_08-10-00-2.m4a")
+    }
+
+    @Test func symbolicLinkToDirectoryIsAccepted() throws {
+        let directory = try makeTemporaryDirectory()
+        let target = directory.appendingPathComponent("real")
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        let link = directory.appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        #expect(try OutputLocation.prepareDirectory(link.path).path == link.path)
+    }
+
     @Test func fileNameGivesUpWhenEverythingExists() throws {
         #expect(throws: MeetrecError.noAvailableFileName("/tmp")) {
             try OutputLocation.uniqueFileURL(in: URL(fileURLWithPath: "/tmp"), date: Date(), exists: { _ in true })

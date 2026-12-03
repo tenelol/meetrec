@@ -51,7 +51,7 @@ public enum OutputLocation {
         in directory: URL,
         date: Date,
         timeZone: TimeZone = .current,
-        exists: (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) }
+        exists: (URL) -> Bool = isOccupied
     ) throws(MeetrecError) -> URL {
         let base = baseName(for: date, timeZone: timeZone)
         for index in 1...9999 {
@@ -60,6 +60,12 @@ public enum OutputLocation {
             if !exists(candidate) { return candidate }
         }
         throw .noAvailableFileName(directory.path)
+    }
+
+    /// True when anything has this name, including a symbolic link whose target is missing
+    /// (`fileExists` follows links and would call that free).
+    public static func isOccupied(_ url: URL) -> Bool {
+        (try? FileManager.default.attributesOfItem(atPath: url.path)) != nil
     }
 
     private static func underlyingReason(_ error: Error) -> String {

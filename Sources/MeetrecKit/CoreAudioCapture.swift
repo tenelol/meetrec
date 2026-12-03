@@ -15,8 +15,7 @@ public final class CoreAudioCaptureSession: CaptureSession, @unchecked Sendable 
         var aggregate = AudioObjectID(kAudioObjectUnknown)
         var ioProc: AudioDeviceIOProcID?
         var running = false
-        var listeners: [(AudioObjectID, AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
-        var listenerQueue: DispatchQueue?
+        var listeners: [(AudioObjectID, AudioObjectPropertyAddress, Unmanaged<Listener>)] = []
         var stopped = false
     }
 
@@ -26,7 +25,20 @@ public final class CoreAudioCaptureSession: CaptureSession, @unchecked Sendable 
     private let microphone: AudioObjectID
     private let onDeviceChange: @Sendable () -> Void
     private let changeReported = Atomic<Bool>(false)
-    private let listenerQueue = DispatchQueue(label: "meetrec.device-listener")
+
+    /// Client data of one property listener. Registered with the C function pointer API:
+    /// with the block API, Swift hands Core Audio a different block object on removal than
+    /// on registration, so the listener would never be removed.
+    private final class Listener: Sendable {
+        let onChange: @Sendable () -> Void
+        init(onChange: @escaping @Sendable () -> Void) { self.onChange = onChange }
+
+        static let proc: AudioObjectPropertyListenerProc = { _, _, _, clientData in
+            guard let clientData else { return noErr }
+            Unmanaged<Listener>.fromOpaque(clientData).takeUnretainedValue().onChange()
+            return noErr
+        }
+    }
 
     /// Opens the default input device and a system-audio tap, and starts IO.
     public static func open(onDeviceChange: @escaping @Sendable () -> Void) throws(MeetrecError) -> any CaptureSession {
@@ -112,11 +124,13 @@ public final class CoreAudioCaptureSession: CaptureSession, @unchecked Sendable 
             throw .unsupportedStreamFormat("expected \(microphoneStreams.count + 1) input streams, got \(streams.count)")
         }
         for stream in streams { try validate(try streamFormat(stream)) }
-        let layout = CaptureProcessor.Layout(microphoneBuffer: 0, systemBuffer: microphoneStreams.count)
+        let layout = CaptureProcessor.Layout(microphoneBuffers: 0..<microphoneStreams.count, systemBuffer: microphoneStreams.count)
 
         var sampleRate: Float64 = 0
         try check(getProperty(resources.aggregate, kAudioDevicePropertyNominalSampleRate, &sampleRate), "read sample rate")
-        guard sampleRate > 0 else { throw .unsupportedStreamFormat("sample rate \(sampleRate)") }
+        guard sampleRate.isFinite, (8_000...384_000).contains(sampleRate) else {
+            throw .unsupportedStreamFormat("sample rate \(sampleRate)")
+        }
 
         let processor = CaptureProcessor(sampleRate: sampleRate, layout: layout)
         // Runs on the real-time IO thread: only the preallocated processor is touched.
@@ -131,14 +145,18 @@ public final class CoreAudioCaptureSession: CaptureSession, @unchecked Sendable 
     private func startIO() throws(MeetrecError) {
         let microphone = self.microphone
         let aggregate = withResources { $0.aggregate }
+        let sampleRate = processor.sampleRate
         // A new default microphone (e.g. AirPods connected) or the current one disappearing.
-        listen(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultInputDevice) {
+        try listen(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultInputDevice) {
             (try? Self.defaultInputDevice()) != microphone
         }
-        listen(microphone, kAudioDevicePropertyDeviceIsAlive) { !Self.isAlive(microphone) }
+        try listen(microphone, kAudioDevicePropertyDeviceIsAlive) { !Self.isAlive(microphone) }
         // The aggregate's rate follows the microphone; the processor assumes a fixed rate.
-        listen(aggregate, kAudioDevicePropertyNominalSampleRate) { true }
-        listen(aggregate, kAudioDevicePropertyDeviceIsAlive) { !Self.isAlive(aggregate) }
+        try listen(aggregate, kAudioDevicePropertyNominalSampleRate) {
+            var current: Float64 = 0
+            return Self.getProperty(aggregate, kAudioDevicePropertyNominalSampleRate, &current) != noErr || current != sampleRate
+        }
+        try listen(aggregate, kAudioDevicePropertyDeviceIsAlive) { !Self.isAlive(aggregate) }
 
         try withResources { resources throws(MeetrecError) in
             try Self.check(AudioDeviceStart(resources.aggregate, resources.ioProc), "start audio device")
@@ -146,18 +164,20 @@ public final class CoreAudioCaptureSession: CaptureSession, @unchecked Sendable 
         }
     }
 
-    private func listen(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector, _ shouldReport: @escaping @Sendable () -> Bool) {
+    /// Calls `onDeviceChange` once, the first time any listener sees `shouldReport()` hold.
+    /// Without working listeners a device change would go unnoticed, so failure is an error.
+    private func listen(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector, _ shouldReport: @escaping @Sendable () -> Bool) throws(MeetrecError) {
         var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+        let listener = Unmanaged.passRetained(Listener { [weak self] in
             guard let self, shouldReport() else { return }
-            // Report once; the recorder replaces this session on the first report.
             if !self.changeReported.exchange(true, ordering: .relaxed) { self.onDeviceChange() }
+        })
+        let status = AudioObjectAddPropertyListener(object, &address, Listener.proc, listener.toOpaque())
+        guard status == noErr else {
+            listener.release()
+            throw .coreAudio(operation: "watch for device changes", status: status)
         }
-        guard AudioObjectAddPropertyListenerBlock(object, &address, listenerQueue, block) == noErr else { return }
-        withResources {
-            $0.listenerQueue = listenerQueue
-            $0.listeners.append((object, address, block))
-        }
+        withResources { $0.listeners.append((object, address, listener)) }
     }
 
     /// Tears down in reverse order of creation. Each step tolerates partial setup.
@@ -170,9 +190,12 @@ public final class CoreAudioCaptureSession: CaptureSession, @unchecked Sendable 
             AudioDeviceDestroyIOProcID(resources.aggregate, ioProc)
             resources.ioProc = nil
         }
-        for (object, address, block) in resources.listeners {
+        for (object, address, listener) in resources.listeners {
             var address = address
-            AudioObjectRemovePropertyListenerBlock(object, &address, resources.listenerQueue, block)
+            AudioObjectRemovePropertyListener(object, &address, Listener.proc, listener.toOpaque())
+            // Core Audio does not promise that a notification already in flight has finished
+            // when removal returns, so the client data outlives it by a safe margin.
+            DispatchQueue.global().asyncAfter(deadline: .now() + 5) { listener.release() }
         }
         resources.listeners = []
         if resources.aggregate != kAudioObjectUnknown {
@@ -218,7 +241,9 @@ public final class CoreAudioCaptureSession: CaptureSession, @unchecked Sendable 
     static func validate(_ format: AudioStreamBasicDescription) throws(MeetrecError) {
         let isFloat = format.mFormatFlags & kAudioFormatFlagIsFloat != 0
         let isInterleaved = format.mFormatFlags & kAudioFormatFlagIsNonInterleaved == 0
-        guard format.mFormatID == kAudioFormatLinearPCM, isFloat, isInterleaved, format.mBitsPerChannel == 32, format.mChannelsPerFrame > 0 else {
+        let isNativeEndian = format.mFormatFlags & kAudioFormatFlagIsBigEndian == kAudioFormatFlagsNativeEndian
+        guard format.mFormatID == kAudioFormatLinearPCM, isFloat, isInterleaved, isNativeEndian, format.mBitsPerChannel == 32,
+              format.mChannelsPerFrame > 0, format.mBytesPerFrame == format.mChannelsPerFrame * 4 else {
             throw .unsupportedStreamFormat("format \(format.mFormatID) flags \(format.mFormatFlags) \(format.mBitsPerChannel) bit \(format.mChannelsPerFrame) ch")
         }
     }
@@ -230,7 +255,7 @@ public final class CoreAudioCaptureSession: CaptureSession, @unchecked Sendable 
         return value.takeRetainedValue() as String
     }
 
-    private static func getProperty<T: BitwiseCopyable>(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector, _ value: inout T) -> OSStatus {
+    fileprivate static func getProperty<T: BitwiseCopyable>(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector, _ value: inout T) -> OSStatus {
         var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
         var size = UInt32(MemoryLayout<T>.size)
         return AudioObjectGetPropertyData(object, &address, 0, nil, &size, &value)

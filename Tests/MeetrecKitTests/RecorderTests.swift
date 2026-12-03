@@ -10,6 +10,16 @@ import Testing
         options.startTimeout = .milliseconds(200)
         options.stallTimeout = .seconds(30)
         options.pumpInterval = .milliseconds(5)
+        options.reopenTimeout = .milliseconds(60)
+        options.reopenInterval = .milliseconds(10)
+        return options
+    }
+
+    /// For tests that deliver the first audio themselves: the start must not time out
+    /// first, however busy the machine is.
+    static func patientOptions() -> Recorder.Options {
+        var options = fastOptions()
+        options.startTimeout = .seconds(60)
         return options
     }
 
@@ -21,7 +31,7 @@ import Testing
         let capture = FakeCapture(sessions ?? [.success(first)])
         if sessions != nil, case .success(let session) = sessions![0] { session.deliver(frames: 480) }
         let sink = FakeSink()
-        let recorder = Recorder(sink: sink, options: options, captureFactory: capture.factory, onInterruption: onInterruption)
+        let recorder = Recorder(options: options, captureFactory: capture.factory, makeSink: sink.factory, onInterruption: onInterruption)
         try await recorder.start()
         return (recorder, capture, sink)
     }
@@ -30,7 +40,7 @@ import Testing
         let session = FakeSession()
         let capture = FakeCapture([.success(session)])
         let sink = FakeSink()
-        let recorder = Recorder(sink: sink, options: Self.fastOptions(), captureFactory: capture.factory)
+        let recorder = Recorder(options: Self.patientOptions(), captureFactory: capture.factory, makeSink: sink.factory)
         #expect(await recorder.state == .idle)
 
         let starting = Task { try await recorder.start() }
@@ -71,10 +81,10 @@ import Testing
     @Test func startFailureReleasesEverything() async {
         let capture = FakeCapture([.failure(.noInputDevice)])
         let sink = FakeSink()
-        let recorder = Recorder(sink: sink, options: Self.fastOptions(), captureFactory: capture.factory)
+        let recorder = Recorder(options: Self.fastOptions(), captureFactory: capture.factory, makeSink: sink.factory)
         await #expect(throws: MeetrecError.noInputDevice) { try await recorder.start() }
         #expect(await recorder.state == .failed)
-        #expect(sink.cancelCount == 1 && sink.finishCount == 0)
+        #expect(sink.created == 0, "no output file may be created when capture cannot start")
         // Stopping after a failed start is harmless and still reports failure.
         #expect(await recorder.stop() == .failure(.nothingRecorded))
     }
@@ -83,10 +93,10 @@ import Testing
         let session = FakeSession()  // never delivers audio, like a blocked permission
         let capture = FakeCapture([.success(session)])
         let sink = FakeSink()
-        let recorder = Recorder(sink: sink, options: Self.fastOptions(), captureFactory: capture.factory)
+        let recorder = Recorder(options: Self.fastOptions(), captureFactory: capture.factory, makeSink: sink.factory)
         await #expect(throws: MeetrecError.captureDidNotStart) { try await recorder.start() }
         #expect(session.stopCount == 1)
-        #expect(sink.cancelCount == 1)
+        #expect(sink.created == 0)
         #expect(await recorder.state == .failed)
     }
 
@@ -96,7 +106,7 @@ import Testing
         let sink = FakeSink()
         var options = Self.fastOptions()
         options.startTimeout = .seconds(30)
-        let recorder = Recorder(sink: sink, options: options, captureFactory: capture.factory)
+        let recorder = Recorder(options: options, captureFactory: capture.factory, makeSink: sink.factory)
         let starting = Task { () -> MeetrecError? in
             do throws(MeetrecError) { try await recorder.start(); return nil } catch { return error }
         }
@@ -104,14 +114,17 @@ import Testing
         #expect(await recorder.stop() == .failure(.nothingRecorded))
         #expect(await starting.value == .nothingRecorded)
         #expect(session.stopCount >= 1)
-        #expect(sink.cancelCount >= 1 && sink.finishCount == 0)
+        #expect(sink.created == 0 && sink.finishCount == 0)
     }
 
     @Test func stopBeforeStartSavesNothing() async {
         let sink = FakeSink()
-        let recorder = Recorder(sink: sink, captureFactory: FakeCapture([]).factory)
+        let recorder = Recorder(captureFactory: FakeCapture([]).factory, makeSink: sink.factory)
         #expect(await recorder.stop() == .failure(.nothingRecorded))
-        #expect(sink.cancelCount == 1 && sink.finishCount == 0)
+        #expect(sink.created == 0 && sink.finishCount == 0)
+        // A start that comes after the stop request must not begin recording.
+        await #expect(throws: MeetrecError.nothingRecorded) { try await recorder.start() }
+        #expect(sink.created == 0)
     }
 
     @Test func repeatedStopFinalizesOnce() async throws {
@@ -136,12 +149,119 @@ import Testing
         #expect(capture.opened[0].stopCount == 1)
     }
 
-    @Test func startAfterStopDoesNothing() async throws {
+    @Test func startAfterStopIsRejected() async throws {
         let (recorder, capture, _) = try await Self.started()
         _ = await recorder.stop()
-        try await recorder.start()
+        await #expect(throws: MeetrecError.nothingRecorded) { try await recorder.start() }
         #expect(capture.opened.count == 1)
         #expect(await recorder.state == .finished)
+    }
+
+    @Test func outputFileIsCreatedOnlyOnceAudioFlows() async throws {
+        let session = FakeSession()
+        let capture = FakeCapture([.success(session)])
+        let sink = FakeSink()
+        let recorder = Recorder(options: Self.patientOptions(), captureFactory: capture.factory, makeSink: sink.factory)
+        let starting = Task { try await recorder.start() }
+        #expect(await eventually { await recorder.state == .starting })
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(sink.created == 0)
+        session.deliver(frames: 480)
+        try await starting.value
+        #expect(sink.created == 1)
+        _ = await recorder.stop()
+    }
+
+    @Test func failureToCreateTheFileReleasesTheDevice() async {
+        let session = FakeSession()
+        session.deliver(frames: 480)
+        let capture = FakeCapture([.success(session)])
+        let sink = FakeSink()
+        sink.failCreate(with: .writerFailed("read-only volume"))
+        let recorder = Recorder(options: Self.fastOptions(), captureFactory: capture.factory, makeSink: sink.factory)
+        await #expect(throws: MeetrecError.writerFailed("read-only volume")) { try await recorder.start() }
+        #expect(session.stopCount == 1)
+        #expect(await recorder.state == .failed)
+    }
+
+    /// A real writer that failed while appending also fails to finish.
+    @Test func writeFailureFollowedByFinishFailureIsReported() async throws {
+        let (recorder, capture, sink) = try await Self.started()
+        #expect(await eventually { sink.frames == 480 })
+        sink.failAppend(with: .writerFailed("disk full"))
+        sink.failFinish(with: .writerFailed("disk full"))
+        capture.opened[0].deliver(frames: 480)
+        #expect(await eventually { capture.opened[0].stopCount >= 1 })
+        #expect(await recorder.stop() == .failure(.writerFailed("disk full")))
+        #expect(await recorder.state == .failed)
+    }
+
+    @Test func deviceChangeWhileStartingIsHandledOnceRecording() async throws {
+        let first = FakeSession()
+        let second = FakeSession(sampleRate: 16_000)
+        let capture = FakeCapture([.success(first), .success(second)])
+        let sink = FakeSink()
+        let recorder = Recorder(options: Self.patientOptions(), captureFactory: capture.factory, makeSink: sink.factory)
+        let starting = Task { try await recorder.start() }
+        #expect(await eventually { await recorder.state == .starting && capture.opened.count == 1 })
+        // E.g. a Bluetooth headset switching profile while the permission dialog is open.
+        capture.triggerDeviceChange()
+        try await Task.sleep(for: .milliseconds(20))
+        #expect(capture.opened.count == 1)
+        first.deliver(frames: 480)
+        try await starting.value
+        #expect(await eventually { capture.opened.count == 2 })
+        #expect(first.stopCount == 1)
+        second.deliver(frames: 1600)
+        let summary = try await recorder.stop().get()
+        #expect(summary.deviceRestarts == 1 && summary.interruption == nil)
+    }
+
+    @Test func lateNotificationFromAReplacedSessionIsIgnored() async throws {
+        let sessions = [FakeSession(), FakeSession(), FakeSession()]
+        let (recorder, capture, _) = try await Self.started(sessions: sessions.map { .success($0) })
+        capture.triggerDeviceChange()
+        #expect(await eventually { capture.opened.count == 2 })
+        // The first session's listener fires again after it was replaced.
+        capture.triggerDeviceChange(ofSession: 0)
+        capture.triggerDeviceChange(ofSession: 0)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(capture.opened.count == 2)
+        #expect(sessions[1].stopCount == 0)
+        sessions[1].deliver(frames: 480)
+        #expect(try await recorder.stop().get().deviceRestarts == 1)
+    }
+
+    /// Unplugging a microphone is reported before macOS has chosen the next default input.
+    @Test func reopeningIsRetriedWhileTheSystemSettles() async throws {
+        let first = FakeSession()
+        let replacement = FakeSession()
+        var options = Self.fastOptions()
+        options.reopenTimeout = .seconds(5)
+        let (recorder, capture, _) = try await Self.started(
+            sessions: [.success(first), .failure(.noInputDevice), .failure(.noInputDevice), .success(replacement)], options: options)
+        capture.triggerDeviceChange()
+        #expect(await eventually { capture.opened.count == 2 })
+        #expect(capture.attempts == 4)
+        replacement.deliver(frames: 480)
+        let summary = try await recorder.stop().get()
+        #expect(summary.deviceRestarts == 1 && summary.interruption == nil)
+        // The two failed attempts (10 ms apart) are kept as silence.
+        #expect(summary.paddedSeconds >= 0.02)
+    }
+
+    /// Overflow at a device rate other than 48 kHz: the padding must be in output time.
+    @Test func ringOverflowAtAnotherSampleRateKeepsDuration() async throws {
+        var options = Self.fastOptions()
+        options.pumpInterval = .seconds(60)
+        let session = FakeSession(sampleRate: 24_000)
+        let (recorder, _, sink) = try await Self.started(sessions: [.success(session)], options: options)
+        #expect(await eventually { sink.frames > 0 })
+        session.deliver(frames: 24_000 * 12)  // 12 s into a 10 s ring
+        let summary = try await recorder.stop().get()
+        #expect(session.processor.droppedFrames > 0)
+        #expect(abs(summary.duration - 12.02) < 0.01)
+        #expect(abs(summary.paddedSeconds - Double(session.processor.droppedFrames) / 24_000) < 0.01)
     }
 
     @Test func writeFailureInterruptsReleasesDeviceAndReports() async throws {

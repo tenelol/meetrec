@@ -270,23 +270,63 @@ import Testing
         #expect(processor.paddedFrames == 0)
     }
 
-    @Test func invalidTimestampsAreIgnored() {
+    /// A cycle without a valid timestamp still advances the timeline by its length.
+    @Test func cycleWithoutTimestampIsAssumedContiguous() {
         let processor = makeProcessor()
-        feed(processor, microphone: [0.1], system: [0, 0], frames: 1, sampleTime: 100)
-        feed(processor, microphone: [0.1], system: [0, 0], frames: 1, sampleTime: nil)
-        feed(processor, microphone: [0.1], system: [0, 0], frames: 1, sampleTime: 101)
-        #expect(processor.ring.availableFrames == 3)
+        let microphone = [Float](repeating: 0.1, count: 512), system = [Float](repeating: 0, count: 1024)
+        feed(processor, microphone: microphone, system: system, frames: 512, sampleTime: 100)
+        feed(processor, microphone: microphone, system: system, frames: 512, sampleTime: nil)
+        feed(processor, microphone: microphone, system: system, frames: 512, sampleTime: 1124)
+        #expect(processor.ring.availableFrames == 1536)
+        #expect(processor.paddedFrames == 0)
+        // A real gap after the untimed cycle is still detected.
+        feed(processor, microphone: microphone, system: system, frames: 512, sampleTime: 1636 + 100)
+        #expect(processor.paddedFrames == 100)
+    }
+
+    /// Core Audio reports a dropped-out stream as a null pointer with zero bytes.
+    @Test func emptyBufferDoesNotDiscardTheOtherSource() {
+        let processor = makeProcessor()
+        feed(processor, streams: [.init(samples: nil, channels: 1), .init(samples: [0.25, 0.5, 0.25, 0.5], channels: 2)])
+        feed(processor, streams: [.init(samples: [0.5, 0.5], channels: 1), .init(samples: nil, channels: 2)])
+        #expect(readAll(processor.ring) == [0.25, 0.5, 0.25, 0.5, 0.5, 0.5, 0.5, 0.5])
+        feed(processor, streams: [.init(samples: nil, channels: 1), .init(samples: nil, channels: 2)])
+        #expect(processor.ring.availableFrames == 0)
+    }
+
+    @Test func everyMicrophoneStreamIsMixed() {
+        let processor = CaptureProcessor(sampleRate: 48_000, layout: .init(microphoneBuffers: 0..<2, systemBuffer: 2))
+        feed(processor, streams: [.init(samples: [0.125], channels: 1), .init(samples: [0.25], channels: 1), .init(samples: [0.25, 0], channels: 2)])
+        #expect(readAll(processor.ring) == [0.625, 0.375])
+        #expect(processor.microphonePeak == 0.25 && processor.systemPeak == 0.25)
+    }
+
+    /// Channels that are not mixed must not make a silent source look alive.
+    @Test func peakOnlyCountsChannelsThatAreMixed() {
+        let processor = makeProcessor()
+        feed(processor, microphone: [0, 0, 0.9, 0, 0, 0.9], microphoneChannels: 3, system: [0, 0, 0, 0], frames: 2)
+        #expect(processor.microphonePeak == 0)
+        #expect(readAll(processor.ring) == [0, 0, 0, 0])
+    }
+
+    /// Silence that does not fit in the ring is counted once, as dropped, not also as padded.
+    @Test func gapLargerThanFreeSpaceIsNotCountedTwice() {
+        let processor = CaptureProcessor(sampleRate: 1000, layout: .init(microphoneBuffers: 0..<1, systemBuffer: 1), bufferSeconds: 1, maxGapSeconds: 2)
+        feed(processor, microphone: .init(repeating: 0.1, count: 900), system: .init(repeating: 0, count: 1800), frames: 900, sampleTime: 0)
+        feed(processor, microphone: [0.1], system: [0, 0], frames: 1, sampleTime: 900 + 500)
+        #expect(processor.paddedFrames == 100)
+        #expect(processor.droppedFrames == 400 + 1)
     }
 
     @Test func overflowIsCountedNotSilentlyLost() {
-        let processor = CaptureProcessor(sampleRate: 1000, layout: .init(microphoneBuffer: 0, systemBuffer: 1), bufferSeconds: 1)
+        let processor = CaptureProcessor(sampleRate: 1000, layout: .init(microphoneBuffers: 0..<1, systemBuffer: 1), bufferSeconds: 1)
         feed(processor, microphone: .init(repeating: 0.1, count: 1500), system: .init(repeating: 0, count: 3000), frames: 1500)
         #expect(processor.ring.availableFrames == 1000)
         #expect(processor.droppedFrames == 500)
     }
 
     @Test func layoutOutsideBufferListIsIgnored() {
-        let processor = CaptureProcessor(sampleRate: 48_000, layout: .init(microphoneBuffer: 0, systemBuffer: 5))
+        let processor = CaptureProcessor(sampleRate: 48_000, layout: .init(microphoneBuffers: 0..<1, systemBuffer: 5))
         feed(processor, microphone: [0.1], system: [0, 0], frames: 1)
         #expect(processor.ring.availableFrames == 0 && processor.callbacks == 0)
     }

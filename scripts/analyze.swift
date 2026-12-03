@@ -1,6 +1,6 @@
 // Verification tool: decodes a recording and reports measurable facts about it.
 // Build: swiftc -O scripts/analyze.swift -o .build/analyze
-// Usage: analyze <file> [--tone <Hz>]... [--window <ms>] [--onsets]
+// Usage: analyze <file> [--tone <Hz>]... [--window <ms>] [--min-level <dBFS>] [--onsets]
 import AVFoundation
 import Foundation
 
@@ -9,11 +9,14 @@ guard let path = arguments.first else { print("usage: analyze <file> [--tone Hz]
 arguments.removeFirst()
 var tones: [Double] = []
 var windowMilliseconds = 100.0
+// Absolute tone amplitude that counts as "present". Default: half of the usual level.
+var minimumLevel: Double?
 let onsets = arguments.contains("--onsets")
 arguments.removeAll { $0 == "--onsets" }
 while arguments.count >= 2 {
     if arguments[0] == "--tone" { tones.append(Double(arguments[1])!) }
     if arguments[0] == "--window" { windowMilliseconds = Double(arguments[1])! }
+    if arguments[0] == "--min-level" { minimumLevel = pow(10, Double(arguments[1])! / 20) }
     arguments.removeFirst(2)
 }
 
@@ -81,6 +84,9 @@ func runs(_ flags: [Bool]) -> (count: Int, longest: Int) {
 }
 let digitalSilence = runs(windowPeak.map { $0 < 1e-5 })
 print(String(format: "digital_silence: windows %d/%d runs %d longest_s %.2f", windowPeak.filter { $0 < 1e-5 }.count, windowCount, digitalSilence.count, Double(digitalSilence.longest) * windowMilliseconds / 1000))
+if let firstSilent = windowPeak.firstIndex(where: { $0 < 1e-5 }) {
+    print(String(format: "first_digital_silence_at_s: %.2f", Double(firstSilent) * windowMilliseconds / 1000))
+}
 let sortedRMS = rms.sorted()
 if windowCount > 0 {
     print("window_rms_dbfs: min \(decibels(sortedRMS.first!)) median \(decibels(sortedRMS[windowCount / 2])) max \(decibels(sortedRMS.last!))")
@@ -89,15 +95,24 @@ if windowCount > 0 {
 for tone in tones {
     let amplitude = (0..<windowCount).map { goertzel($0 * window, tone) }
     let reference = amplitude.sorted()[Int(Double(windowCount) * 0.9)]
-    let present = amplitude.map { $0 > reference * 0.5 }
+    let threshold = minimumLevel ?? reference * 0.5
+    let present = amplitude.map { $0 > threshold }
     guard let first = present.firstIndex(of: true), let last = present.lastIndex(of: true) else { print("tone \(tone): absent"); continue }
     if onsets {
         // Start time of every separate burst of the tone, for timeline drift measurements.
+        // Bursts of at least 0.5 s: "start(length)".
         var starts: [String] = []
-        for w in first...last where present[w] && (w == first || !present[w - 1]) {
-            starts.append(String(format: "%.2f", Double(w) * windowMilliseconds / 1000))
+        var w = first
+        while w <= last {
+            guard present[w] else { w += 1; continue }
+            var end = w
+            while end <= last, present[end] { end += 1 }
+            if Double(end - w) * windowMilliseconds >= 500 {
+                starts.append(String(format: "%.2f(%.2f)", Double(w) * windowMilliseconds / 1000, Double(end - w) * windowMilliseconds / 1000))
+            }
+            w = end
         }
-        print("tone \(Int(tone)) Hz onsets_s: \(starts.joined(separator: " "))")
+        print("tone \(Int(tone)) Hz bursts_s: \(starts.joined(separator: " "))")
     }
     let inside = Array(present[first...last])
     let gaps = runs(inside.map { !$0 })

@@ -30,11 +30,14 @@ public enum Mixer {
         }
     }
 
-    /// Largest absolute sample value in an interleaved buffer.
+    /// Largest absolute sample among the channels `accumulate` uses (the first two).
     @inline(__always)
-    public static func peak(_ source: UnsafePointer<Float>, count: Int) -> Float {
+    public static func peak(_ source: UnsafePointer<Float>, channels: Int, frames: Int) -> Float {
         var result: Float = 0
-        for index in 0..<count { result = max(result, abs(source[index])) }
+        let used = min(channels, 2)
+        for frame in 0..<frames {
+            for channel in 0..<used { result = max(result, abs(source[frame * channels + channel])) }
+        }
         return result
     }
 
