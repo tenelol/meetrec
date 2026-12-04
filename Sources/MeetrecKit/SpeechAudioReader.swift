@@ -1,11 +1,25 @@
 @preconcurrency import AVFoundation
 
-/// Reads an audio file chunk by chunk and hands it out as mono PCM in the format the
-/// recognition engine wants. Only one chunk is in memory at a time, so the length of the
-/// file does not matter.
-///
-/// Channels are averaged here instead of leaving it to a converter: the Speech framework's
-/// own file input uses the first channel only, which loses speech that sits in another one.
+/// Mono Float32 audio, handed out chunk by chunk.
+protocol MonoAudioSource: AnyObject {
+    var path: String { get }
+    var sampleRate: Double { get }
+    /// Length of the audio in seconds, as the file reports it.
+    var duration: Double { get }
+    /// The next chunk (deinterleaved Float32, one channel), or nil after the last one.
+    func read() throws(MeetrecError) -> AVAudioPCMBuffer?
+}
+
+/// Which audio of a file to recognise.
+public enum AudioPart: Sendable, Equatable {
+    /// The file as any player would play it. All channels are averaged.
+    case whole
+    /// One side of a recording that carries its sources as separate tracks (see `RecordingTrack`).
+    case microphone, system
+}
+
+/// Hands audio to the recognition engine as mono PCM in the format it wants, chunk by chunk.
+/// Only one chunk is in memory at a time, so the length of the file does not matter.
 public final class SpeechAudioReader {
     /// Length of the audio in seconds, as the file reports it.
     public let duration: Double
@@ -15,14 +29,11 @@ public final class SpeechAudioReader {
     /// One flag per 100 ms of audio read so far: true when any sample in it was not zero.
     private var audible: [Bool] = []
     private let sampleRate: Int
-    private let length: AVAudioFramePosition
     private var framesRead = 0
 
-    private let file: AVAudioFile
-    private let monoFormat: AVAudioFormat
+    private let source: any MonoAudioSource
     private let outputFormat: AVAudioFormat
     private let converter: AVAudioConverter
-    private let readBuffer: AVAudioPCMBuffer
     private var pending: [AVAudioPCMBuffer] = []
     private var reachedEnd = false
 
@@ -30,43 +41,28 @@ public final class SpeechAudioReader {
 
     /// Throws when the file is not audio macOS can decode, or holds no audio.
     public static func checkReadable(_ url: URL) throws(MeetrecError) {
-        _ = try open(url)
+        _ = try FileAudioSource(url: url)
     }
 
-    private static func open(_ url: URL) throws(MeetrecError) -> AVAudioFile {
-        let file: AVAudioFile
-        do {
-            // Float32, deinterleaved, at the file's own rate and channel count.
-            file = try AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false)
-        } catch {
-            throw .unreadableAudio(url.path, reason: error.localizedDescription)
-        }
-        guard file.length > 0, file.processingFormat.sampleRate > 0, file.processingFormat.channelCount > 0 else {
-            throw .unreadableAudio(url.path, reason: "the file contains no audio")
-        }
-        return file
+    /// The whole file, all channels averaged.
+    public convenience init(url: URL, outputFormat: AVAudioFormat) throws(MeetrecError) {
+        try self.init(source: FileAudioSource(url: url), outputFormat: outputFormat)
     }
 
-    public init(url: URL, outputFormat: AVAudioFormat) throws(MeetrecError) {
+    init(source: any MonoAudioSource, outputFormat: AVAudioFormat) throws(MeetrecError) {
         guard outputFormat.channelCount == 1 else {
-            throw .unreadableAudio(url.path, reason: "speech recognition asked for an unsupported audio format: \(outputFormat)")
+            throw .unreadableAudio(source.path, reason: "speech recognition asked for an unsupported audio format: \(outputFormat)")
         }
-        file = try Self.open(url)
-        let source = file.processingFormat
-        // Asked once: computing it can be expensive for compressed files.
-        length = file.length
         guard
             let monoFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: source.sampleRate, channels: 1, interleaved: false),
-            let converter = AVAudioConverter(from: monoFormat, to: outputFormat),
-            let readBuffer = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: Self.chunkFrames)
+            let converter = AVAudioConverter(from: monoFormat, to: outputFormat)
         else {
-            throw .unreadableAudio(url.path, reason: "cannot convert \(source) for speech recognition")
+            throw .unreadableAudio(source.path, reason: "cannot convert \(source.sampleRate) Hz audio for speech recognition")
         }
-        self.monoFormat = monoFormat
+        self.source = source
         self.outputFormat = outputFormat
         self.converter = converter
-        self.readBuffer = readBuffer
-        duration = Double(length) / source.sampleRate
+        duration = source.duration
         sampleRate = max(1, Int(source.sampleRate.rounded()))
     }
 
@@ -101,31 +97,20 @@ public final class SpeechAudioReader {
     }
 
     private func readMono() throws(MeetrecError) -> AVAudioPCMBuffer? {
-        guard file.framePosition < length else { return nil }
-        do {
-            try file.read(into: readBuffer, frameCount: Self.chunkFrames)
-        } catch {
-            throw .unreadableAudio(file.url.path, reason: error.localizedDescription)
-        }
-        let frames = Int(readBuffer.frameLength)
-        // Some compressed files report a length slightly longer than what decodes.
-        guard frames > 0, let channels = readBuffer.floatChannelData else { return nil }
-        guard let mono = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: readBuffer.frameLength), let output = mono.floatChannelData?[0] else {
-            throw .unreadableAudio(file.url.path, reason: "cannot allocate audio buffer")
-        }
-        let channelCount = Int(readBuffer.format.channelCount)
-        let scale = 1 / Float(channelCount)
-        for frame in 0..<frames {
-            var sum: Float = 0
-            for channel in 0..<channelCount { sum += channels[channel][frame] }
-            output[frame] = sum * scale
+        guard let mono = try source.read(), let samples = mono.floatChannelData?[0] else { return nil }
+        let frames = Int(mono.frameLength)
+        for frame in 0..<frames where samples[frame] != 0 {
             // By time, not by a fixed frame count: 11,025 Hz has no whole number of frames per 100 ms.
             let window = (framesRead + frame) * 10 / sampleRate
             while audible.count <= window { audible.append(false) }
-            if output[frame] != 0 { audible[window] = true }
+            audible[window] = true
         }
         framesRead += frames
-        mono.frameLength = readBuffer.frameLength
+        // Silent stretches count as read too.
+        if framesRead > 0 {
+            let last = (framesRead - 1) * 10 / sampleRate
+            while audible.count <= last { audible.append(false) }
+        }
         return mono
     }
 
@@ -137,7 +122,7 @@ public final class SpeechAudioReader {
         var output: [AVAudioPCMBuffer] = []
         while true {
             guard let buffer = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: Self.chunkFrames) else {
-                throw .unreadableAudio(file.url.path, reason: "cannot allocate audio buffer")
+                throw .unreadableAudio(source.path, reason: "cannot allocate audio buffer")
             }
             var error: NSError?
             let status = converter.convert(to: buffer, error: &error) { _, inputStatus in
@@ -158,10 +143,74 @@ public final class SpeechAudioReader {
             case .inputRanDry, .endOfStream:
                 return output
             case .error:
-                throw .unreadableAudio(file.url.path, reason: "audio conversion failed: \(error?.localizedDescription ?? "unknown error")")
+                throw .unreadableAudio(source.path, reason: "audio conversion failed: \(error?.localizedDescription ?? "unknown error")")
             @unknown default:
                 return output
             }
         }
+    }
+}
+
+/// A whole audio file. Channels are averaged here instead of leaving it to a converter: the
+/// Speech framework's own file input uses the first channel only, which loses speech that
+/// sits in another one.
+final class FileAudioSource: MonoAudioSource {
+    let path: String
+    let sampleRate: Double
+    let duration: Double
+    private let file: AVAudioFile
+    private let length: AVAudioFramePosition
+    private let monoFormat: AVAudioFormat
+    private let readBuffer: AVAudioPCMBuffer
+    private static let chunkFrames: AVAudioFrameCount = 32_768
+
+    init(url: URL) throws(MeetrecError) {
+        path = url.path
+        do {
+            // Float32, deinterleaved, at the file's own rate and channel count.
+            file = try AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false)
+        } catch {
+            throw .unreadableAudio(url.path, reason: error.localizedDescription)
+        }
+        let format = file.processingFormat
+        guard file.length > 0, format.sampleRate > 0, format.channelCount > 0 else {
+            throw .unreadableAudio(url.path, reason: "the file contains no audio")
+        }
+        // Asked once: computing it can be expensive for compressed files.
+        length = file.length
+        guard
+            let monoFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: format.sampleRate, channels: 1, interleaved: false),
+            let readBuffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: Self.chunkFrames)
+        else {
+            throw .unreadableAudio(url.path, reason: "cannot convert \(format) for speech recognition")
+        }
+        self.monoFormat = monoFormat
+        self.readBuffer = readBuffer
+        sampleRate = format.sampleRate
+        duration = Double(length) / format.sampleRate
+    }
+
+    func read() throws(MeetrecError) -> AVAudioPCMBuffer? {
+        guard file.framePosition < length else { return nil }
+        do {
+            try file.read(into: readBuffer, frameCount: Self.chunkFrames)
+        } catch {
+            throw .unreadableAudio(path, reason: error.localizedDescription)
+        }
+        let frames = Int(readBuffer.frameLength)
+        // Some compressed files report a length slightly longer than what decodes.
+        guard frames > 0, let channels = readBuffer.floatChannelData else { return nil }
+        guard let mono = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: readBuffer.frameLength), let output = mono.floatChannelData?[0] else {
+            throw .unreadableAudio(path, reason: "cannot allocate audio buffer")
+        }
+        let channelCount = Int(readBuffer.format.channelCount)
+        let scale = 1 / Float(channelCount)
+        for frame in 0..<frames {
+            var sum: Float = 0
+            for channel in 0..<channelCount { sum += channels[channel][frame] }
+            output[frame] = sum * scale
+        }
+        mono.frameLength = readBuffer.frameLength
+        return mono
     }
 }

@@ -10,8 +10,8 @@ public struct MeetrecCommand: AsyncParsableCommand {
         commandName: "meetrec",
         abstract: "Record system audio and the microphone into one M4A file, or transcribe an audio file.",
         usage: """
-            meetrec [<directory>]
-            meetrec --transcribe <file> [--lang <lang>] [--timestamps] [--stdout]
+            meetrec [<directory>] [--auto-transcribe]
+            meetrec --transcribe <file> [--lang <lang>] [--timestamps] [--speakers] [--format <format>] [--stdout]
             """,
         discussion: """
             Recording starts immediately and runs until you press Ctrl+C. The file is named \
@@ -25,6 +25,14 @@ public struct MeetrecCommand: AsyncParsableCommand {
             this Mac and saved as text next to it (meeting.m4a -> meeting.txt), without \
             overwriting an existing file. macOS downloads the speech model for a language \
             the first time it is used; after that no network is needed.
+
+            Recordings made by meetrec 0.3.0 or later also hold the microphone and the \
+            system audio as separate tracks. Players ignore them; --transcribe uses them to \
+            recognise each side on its own, and --speakers shows which side spoke: "Me" is \
+            the microphone, "Remote" is everyone on the other side of the call.
+
+            With --auto-transcribe, the recording is transcribed as soon as it is saved. \
+            The options of --transcribe apply to that transcript.
             """,
         version: version
     )
@@ -35,13 +43,22 @@ public struct MeetrecCommand: AsyncParsableCommand {
     @Option(name: [.customShort("t"), .long], help: ArgumentHelp("Transcribe this audio file instead of recording.", valueName: "file"))
     public var transcribe: String?
 
-    @Option(help: ArgumentHelp("Language spoken in the file, with --transcribe. (default: \(defaultLanguage))", valueName: "lang"))
+    @Flag(help: "Transcribe the recording when it has been saved.")
+    public var autoTranscribe = false
+
+    @Option(help: ArgumentHelp("Language spoken in the file. (default: \(defaultLanguage))", valueName: "lang"))
     public var lang: String?
 
-    @Flag(help: "Start each line with the time it was spoken, like [00:01:23], with --transcribe.")
+    @Flag(help: "Start each line with the time it was spoken, like [00:01:23].")
     public var timestamps = false
 
-    @Flag(help: "Print the transcript to standard output instead of saving a file, with --transcribe.")
+    @Flag(help: "Start each line with who spoke: \"Me\" (microphone) or \"Remote\" (system audio). Needs a recording made by meetrec 0.3.0 or later.")
+    public var speakers = false
+
+    @Option(help: ArgumentHelp("Transcript format: txt, json or srt. json and srt always carry times. (default: txt)", valueName: "format"))
+    public var format: TranscriptFormat?
+
+    @Flag(help: "Print the transcript to standard output instead of saving a file.")
     public var stdout = false
 
     public init() {}
@@ -52,8 +69,11 @@ public struct MeetrecCommand: AsyncParsableCommand {
             guard directory == nil else {
                 throw ValidationError("Pass either a directory to record into or --transcribe <file>, not both.")
             }
-        } else if lang != nil || timestamps || stdout {
-            throw ValidationError("--lang, --timestamps and --stdout only apply together with --transcribe <file>.")
+            guard !autoTranscribe else {
+                throw ValidationError("--auto-transcribe transcribes a new recording; with --transcribe <file> nothing is recorded.")
+            }
+        } else if !autoTranscribe, lang != nil || timestamps || stdout || speakers || format != nil {
+            throw ValidationError("--lang, --timestamps, --speakers, --format and --stdout only apply together with --transcribe <file> or --auto-transcribe.")
         }
         if let lang, lang.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             throw ValidationError("--lang needs a language such as ja-JP or en-US.")
@@ -63,11 +83,16 @@ public struct MeetrecCommand: AsyncParsableCommand {
     public func run() async throws {
         let code: Int32
         do {
+            let transcription = { (file: String) async throws(MeetrecError) -> Int32 in
+                try await TranscribeRun.run(
+                    fileArgument: file, language: lang ?? Self.defaultLanguage, timestamps: timestamps, toStandardOutput: stdout,
+                    speakers: speakers, format: format ?? .txt)
+            }
             if let transcribe {
-                code = try await TranscribeRun.run(
-                    fileArgument: transcribe, language: lang ?? Self.defaultLanguage, timestamps: timestamps, toStandardOutput: stdout)
+                code = try await transcription(transcribe)
             } else {
-                code = try await RecordingRun.run(directoryArgument: directory)
+                let recording = try await RecordingRun.run(directoryArgument: directory)
+                code = try await Self.afterRecording(recording, autoTranscribe: autoTranscribe, transcribe: transcription)
             }
         } catch {
             Console.error(error)
@@ -76,6 +101,33 @@ public struct MeetrecCommand: AsyncParsableCommand {
         if code != 0 { throw ExitCode(code) }
     }
 }
+
+extension MeetrecCommand {
+    /// The recording is on disk whatever happens to its transcript: a failed or cancelled
+    /// transcription is reported, and can be repeated with --transcribe.
+    static func afterRecording(
+        _ recording: RecordingRun.Outcome, autoTranscribe: Bool, transcribe: (String) async throws(MeetrecError) -> Int32
+    ) async throws(MeetrecError) -> Int32 {
+        guard autoTranscribe, let saved = recording.saved else { return recording.code }
+        Console.line()
+        let code: Int32
+        do {
+            code = try await transcribe(saved)
+        } catch {
+            Console.error(error)
+            code = error.exitCode
+        }
+        if code != 0 { Console.line("The recording itself is saved. To transcribe it later: meetrec --transcribe \(Self.shellQuoted(saved))") }
+        // A problem with the recording is the more important one to report.
+        return recording.code != 0 ? recording.code : code
+    }
+
+    static func shellQuoted(_ path: String) -> String {
+        path.allSatisfy({ $0.isLetter || $0.isNumber || "/._-".contains($0) }) && !path.isEmpty ? path : "'" + path.replacing("'", with: "'\\''") + "'"
+    }
+}
+
+extension TranscriptFormat: ExpressibleByArgument {}
 
 /// Status output. Everything goes to stderr so stdout stays free for pipelines.
 enum Console {
@@ -126,7 +178,13 @@ enum RecordingRun {
         case interrupted
     }
 
-    static func run(directoryArgument: String?) async throws(MeetrecError) -> Int32 {
+    struct Outcome: Sendable, Equatable {
+        var code: Int32
+        /// Path of the recording, when one was saved (also a partial one).
+        var saved: String?
+    }
+
+    static func run(directoryArgument: String?) async throws(MeetrecError) -> Outcome {
         signal(SIGPIPE, SIG_IGN)
         let directory = try OutputLocation.prepareDirectory(directoryArgument)
         try await Permissions.ensureMicrophoneAccess(onPrompt: {
@@ -186,7 +244,7 @@ enum RecordingRun {
             earlyStop.cancel()
             if error == .nothingRecorded, let number = signals.withLock({ $0.first }) {
                 Console.line("Cancelled before recording started. Nothing was saved.")
-                return 128 + number
+                return Outcome(code: 128 + number)
             }
             throw error
         }
@@ -211,14 +269,14 @@ enum RecordingRun {
 
         switch await recorder.stop() {
         case .success(let summary):
-            return report(summary, url: url)
+            return Outcome(code: report(summary, url: url), saved: url.path)
         case .failure(let error):
             Console.error(error)
             // The writer failed, but the fragments written before the failure may still play.
             if FileManager.default.fileExists(atPath: url.path) {
                 Console.line("A partial recording may remain at: \(url.path)")
             }
-            return error.exitCode
+            return Outcome(code: error.exitCode)
         }
     }
 

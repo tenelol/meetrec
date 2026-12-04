@@ -5,6 +5,9 @@ import Synchronization
 enum TranscribeRun {
     private struct Progress: Sendable {
         var transcript = Transcript()
+        /// Parts of the file recognised so far, and how far the current one has come (seconds).
+        var partsDone = 0
+        var partDone = 0.0
         var duration: Double?
         var download: Double?
         var released: [String] = []
@@ -52,28 +55,44 @@ enum TranscribeRun {
         language: String,
         timestamps: Bool,
         toStandardOutput: Bool,
+        speakers: Bool = false,
+        format: TranscriptFormat = .txt,
         currentDirectory: String = FileManager.default.currentDirectoryPath,
         engine: (any TranscriptionEngine)? = nil,
+        hasSourceTracks: (URL) async -> Bool = { await RecordingSources.find(in: $0) != nil },
         watchSignals: (@escaping @Sendable (Int32) -> Void) -> AnyObject? = { SignalWatcher(handler: $0) },
         writeStandardOutput: (String) -> Int32 = { FileDescriptorOutput.writeAll($0, to: STDOUT_FILENO) },
-        save: (String, String) throws(MeetrecError) -> String = { (text, audio) throws(MeetrecError) in try TranscriptOutput.write(text, forAudio: audio) }
+        save: (String, String, String) throws(MeetrecError) -> String = { (text, audio, fileExtension) throws(MeetrecError) in
+            try TranscriptOutput.write(text, forAudio: audio, fileExtension: fileExtension)
+        }
     ) async throws(MeetrecError) -> Int32 {
         signal(SIGPIPE, SIG_IGN)
         let audio = try TranscriptOutput.resolveInput(fileArgument, currentDirectory: currentDirectory)
         // Reject a file that is not audio before a model download or a long run starts.
         try SpeechAudioReader.checkReadable(URL(fileURLWithPath: audio))
         if !toStandardOutput { try TranscriptOutput.checkWritableDirectory(forAudio: audio) }
+        // A recording that carries its two sources separately is recognised source by
+        // source: speech that overlaps, or is much quieter on one side, survives that way,
+        // and every sentence is known to come from this Mac or from the other side.
+        let separate = await hasSourceTracks(URL(fileURLWithPath: audio))
+        if speakers && !separate { throw .noSourceTracks(audio) }
+        let parts: [(part: AudioPart, speaker: Speaker?)] = separate ? [(.microphone, .me), (.system, .remote)] : [(.whole, nil)]
         let engine: any TranscriptionEngine = if let engine { engine } else { try TranscriptionSupport.defaultEngine() }
 
         let progress = ProgressBox()
         let work = Task {
-            try await engine.transcribe(URL(fileURLWithPath: audio), language: language) { event in
-                progress.withLock { state in
-                    switch event {
-                    case .downloadingModel(let fraction): state.download = fraction
-                    case .started(let duration): state.duration = duration
-                    case .result(let result): state.transcript.add(result)
-                    case .releasedModel(let language): state.released.append(language)
+            for (index, (part, speaker)) in parts.enumerated() {
+                progress.withLock { $0.partsDone = index; $0.partDone = 0 }
+                try await engine.transcribe(URL(fileURLWithPath: audio), part: part, language: language) { event in
+                    progress.withLock { state in
+                        switch event {
+                        case .downloadingModel(let fraction): state.download = fraction
+                        case .started(let duration): state.duration = duration
+                        case .result(let result):
+                            state.transcript.add(result, speaker: speaker)
+                            if result.isFinal, result.end.isFinite { state.partDone = max(state.partDone, result.end) }
+                        case .releasedModel(let language): state.released.append(language)
+                        }
                     }
                 }
             }
@@ -99,9 +118,10 @@ enum TranscribeRun {
             var announcedDownload = false
             while !Task.isCancelled {
                 announceReleases(progress)
-                let state = progress.withLock { ($0.duration, $0.download, $0.transcript.finalizedThrough) }
+                let state = progress.withLock { ($0.duration, $0.download, $0.partsDone, $0.partDone) }
                 if let duration = state.0 {
-                    Console.status(Self.statusLine(done: state.2, duration: duration, elapsed: elapsed()))
+                    let done = (Double(state.2) * duration + min(state.3, duration)) / Double(parts.count)
+                    Console.status(Self.statusLine(done: done, duration: duration, elapsed: elapsed()))
                 } else if let fraction = state.1 {
                     if !announcedDownload {
                         announcedDownload = true
@@ -131,7 +151,8 @@ enum TranscribeRun {
             throw (error as? MeetrecError) ?? .transcriptionFailed(error.localizedDescription)
         }
         let state = progress.withLock { $0 }
-        let text = state.transcript.text(timestamps: timestamps)
+        let text = format.render(
+            state.transcript, options: .init(timestamps: timestamps, speakers: speakers, language: language, duration: state.duration ?? 0))
         // A signal that arrived after the last result, or while the text was put together,
         // still means "stop". From here on signals are left for the save to finish.
         let stop = signals.withLock { state -> Int32? in
@@ -142,12 +163,12 @@ enum TranscribeRun {
         if let stop { return cancelled(stop) }
 
         Console.line("Transcribed \(Console.elapsed(state.duration ?? 0)) of audio in \(elapsed()).")
-        if text.isEmpty { Console.line("Warning: no speech was recognised, so the transcript is empty.") }
+        if state.transcript.lines.isEmpty { Console.line("Warning: no speech was recognised, so the transcript is empty.") }
         if toStandardOutput {
             let code = writeStandardOutput(text)
             guard code == 0 else { throw .cannotWriteTranscript("standard output", reason: String(cString: strerror(code))) }
         } else {
-            Console.line("Saved: \(try save(text, audio))")
+            Console.line("Saved: \(try save(text, audio, format.fileExtension))")
         }
         return 0
     }

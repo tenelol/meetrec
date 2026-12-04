@@ -18,6 +18,7 @@ public enum MeetrecError: Error, Equatable, Sendable {
     case inputNotAFile(String)
     case inputNotReadable(String)
     case unreadableAudio(String, reason: String)
+    case noSourceTracks(String)
     case transcriptionRequiresNewerOS(current: String)
     case transcriptionUnavailable
     case unsupportedLanguage(String, supported: [String])
@@ -59,6 +60,8 @@ public enum MeetrecError: Error, Equatable, Sendable {
             "No permission to read the audio file: \(path)"
         case .unreadableAudio(let path, let reason):
             "Cannot read audio from: \(path) (\(reason))"
+        case .noSourceTracks(let path):
+            "No separate microphone and system audio tracks in: \(path)"
         case .transcriptionRequiresNewerOS(let current):
             "Transcription needs macOS 26 or later; this Mac runs macOS \(current)."
         case .transcriptionUnavailable:
@@ -105,6 +108,8 @@ public enum MeetrecError: Error, Equatable, Sendable {
             "Fix the file's permissions (ls -l <file>)."
         case .unreadableAudio:
             "Use an audio file macOS can decode, such as M4A, WAV, AIFF, CAF, MP3 or FLAC."
+        case .noSourceTracks:
+            "--speakers needs a recording made with meetrec 0.3.0 or later. Transcribe this file without --speakers."
         case .transcriptionRequiresNewerOS:
             "Update macOS to transcribe. Recording works on this version."
         case .transcriptionUnavailable:
@@ -135,7 +140,7 @@ public enum MeetrecError: Error, Equatable, Sendable {
             74  // EX_IOERR
         case .inputNotFound, .inputNotAFile, .inputNotReadable:
             66  // EX_NOINPUT
-        case .unreadableAudio:
+        case .unreadableAudio, .noSourceTracks:
             65  // EX_DATAERR
         case .transcriptionRequiresNewerOS, .transcriptionUnavailable, .unsupportedLanguage, .modelDownloadFailed:
             69  // EX_UNAVAILABLE

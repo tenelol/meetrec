@@ -126,7 +126,7 @@ import Testing
     @Test func helpShowsTranscribeOptions() throws {
         let output = try Self.run(["--help"])
         #expect(output.status == 0)
-        #expect(output.stdout.contains("meetrec --transcribe <file> [--lang <lang>] [--timestamps] [--stdout]"))
+        #expect(output.stdout.contains("meetrec --transcribe <file> [--lang <lang>] [--timestamps] [--speakers] [--format <format>] [--stdout]"))
         #expect(output.stdout.contains("-t, --transcribe <file>"))
     }
 }

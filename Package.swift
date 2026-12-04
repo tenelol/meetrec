@@ -30,6 +30,8 @@ let package = Package(
                 .unsafeFlags(["-Xlinker", "-sectcreate", "-Xlinker", "__TEXT", "-Xlinker", "__info_plist", "-Xlinker", infoPlist])
             ]
         ),
+        // Development tool for the verification scripts; not a product, so it is not installed.
+        .executableTarget(name: "meetrec-pack", dependencies: ["MeetrecKit"]),
         .testTarget(name: "MeetrecKitTests", dependencies: ["MeetrecKit"]),
     ]
 )

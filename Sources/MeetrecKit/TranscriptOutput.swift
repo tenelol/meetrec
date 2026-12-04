@@ -28,9 +28,9 @@ public enum TranscriptOutput {
     }
 
     /// `meeting.m4a` -> `meeting.txt`, then `meeting-2.txt`, `meeting-3.txt`, ...
-    static func candidate(forAudio audio: String, index: Int) -> String {
+    static func candidate(forAudio audio: String, index: Int, fileExtension: String = "txt") -> String {
         let base = (audio as NSString).deletingPathExtension
-        return index == 1 ? "\(base).txt" : "\(base)-\(index).txt"
+        return index == 1 ? "\(base).\(fileExtension)" : "\(base)-\(index).\(fileExtension)"
     }
 
     /// Writes the transcript next to the audio file and returns where it went.
@@ -38,12 +38,12 @@ public enum TranscriptOutput {
     /// The text is written to a temporary file, which is then moved to the first free name
     /// with a rename that refuses to replace anything. A reader therefore sees either no
     /// file or the complete transcript, and two runs can never end up with the same name.
-    public static func write(_ text: String, forAudio audio: String) throws(MeetrecError) -> String {
-        try write(text, forAudio: audio, place: placeExclusively)
+    public static func write(_ text: String, forAudio audio: String, fileExtension: String = "txt") throws(MeetrecError) -> String {
+        try write(text, forAudio: audio, fileExtension: fileExtension, place: placeExclusively)
     }
 
     /// `place` moves the temporary file to a name nothing else has; it returns an errno, or 0.
-    static func write(_ text: String, forAudio audio: String, place: (String, String) -> Int32) throws(MeetrecError) -> String {
+    static func write(_ text: String, forAudio audio: String, fileExtension: String = "txt", place: (String, String) -> Int32) throws(MeetrecError) -> String {
         let directory = (audio as NSString).deletingLastPathComponent
         let temporary = (directory as NSString).appendingPathComponent(".meetrec-\(UUID().uuidString).tmp")
         // O_EXCL: never write through something that already has this name, link or not.
@@ -56,7 +56,7 @@ public enum TranscriptOutput {
             throw .cannotWriteTranscript(directory, reason: describe(failure))
         }
         for index in 1...9999 {
-            let destination = candidate(forAudio: audio, index: index)
+            let destination = candidate(forAudio: audio, index: index, fileExtension: fileExtension)
             let code = place(temporary, destination)
             if code == 0 { return destination }
             if code == EEXIST { continue }

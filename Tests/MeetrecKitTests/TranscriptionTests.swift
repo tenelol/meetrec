@@ -50,8 +50,8 @@ private func result(_ start: Double, _ end: Double, _ text: String, final: Bool 
 
     @Test func helpDescribesBothModes() {
         let help = MeetrecCommand.helpMessage()
-        #expect(help.contains("USAGE: meetrec [<directory>]"))
-        #expect(help.contains("meetrec --transcribe <file> [--lang <lang>] [--timestamps] [--stdout]"))
+        #expect(help.contains("USAGE: meetrec [<directory>] [--auto-transcribe]"))
+        #expect(help.contains("meetrec --transcribe <file> [--lang <lang>] [--timestamps] [--speakers] [--format <format>] [--stdout]"))
         #expect(help.contains("-t, --transcribe <file>"))
         #expect(help.contains("default: ja-JP"))
     }
@@ -136,7 +136,7 @@ private func result(_ start: Double, _ end: Double, _ text: String, final: Bool 
         // token starts with that same space.
         var transcript = Transcript()
         transcript.add(RecognizedResult(start: 2, end: 9, tokens: [Token("Hello."), Token(" Thanks.", start: 8.0)]))
-        #expect(transcript.lines == [.init(start: 2, text: "Hello."), .init(start: 8, text: "Thanks.")])
+        #expect(transcript.lines == [.init(start: 2, end: 8, text: "Hello."), .init(start: 8, end: 9, text: "Thanks.")])
     }
 
     @Test func lineBreaksInsideAResultDoNotBreakTheLineFormat() {
@@ -161,7 +161,7 @@ private func result(_ start: Double, _ end: Double, _ text: String, final: Bool 
     @Test func missingTokenTimesFallBackToTheResultStart() {
         var transcript = Transcript()
         transcript.add(RecognizedResult(start: 42, end: 50, tokens: [Token("時間のない結果です。"), Token("二つ目です。")]))
-        #expect(transcript.lines == [.init(start: 42, text: "時間のない結果です。"), .init(start: 42, text: "二つ目です。")])
+        #expect(transcript.lines == [.init(start: 42, end: 42, text: "時間のない結果です。"), .init(start: 42, end: 50, text: "二つ目です。")])
     }
 
     @Test func timestampsBeyondAnHourAndADay() {
@@ -343,7 +343,7 @@ private func result(_ start: Double, _ end: Double, _ text: String, final: Bool 
 }
 
 /// Writes test tones through AVAudioFile, the same decoder path real files take.
-private func writeAudio(
+func writeAudio(
     _ url: URL, sampleRate: Double, channels: [[Float]], settings: [String: Any]? = nil
 ) throws {
     // More than two channels need an explicit layout.
@@ -362,7 +362,7 @@ private func writeAudio(
     try file.write(from: buffer)
 }
 
-private func tone(_ frequency: Double, sampleRate: Double, seconds: Double, amplitude: Float = 0.5) -> [Float] {
+func tone(_ frequency: Double, sampleRate: Double, seconds: Double, amplitude: Float = 0.5) -> [Float] {
     sine(frequency: frequency, sampleRate: sampleRate, frames: Int(sampleRate * seconds), amplitude: amplitude, channels: 1)
 }
 
@@ -557,13 +557,18 @@ final class FakeEngine: TranscriptionEngine, Sendable {
 
     let steps: [Step]
     let calls = Mutex<[(URL, String)]>([])
+    let parts = Mutex<[AudioPart]>([])
+    /// Results reported for one part only, after the scripted steps.
+    let perPart = Mutex<[AudioPart: [RecognizedResult]]>([:])
     let reachedHang = Mutex(false)
     let sawCancellation = Mutex(false)
 
     init(_ steps: [Step]) { self.steps = steps }
 
-    func transcribe(_ audio: URL, language: String, report: @escaping @Sendable (TranscriptionEvent) -> Void) async throws {
+    func transcribe(_ audio: URL, part: AudioPart, language: String, report: @escaping @Sendable (TranscriptionEvent) -> Void) async throws {
         calls.withLock { $0.append((audio, language)) }
+        parts.withLock { $0.append(part) }
+        for result in perPart.withLock({ $0[part] ?? [] }) { report(.result(result)) }
         for step in steps {
             switch step {
             case .event(let event): report(event)
@@ -733,7 +738,7 @@ final class SignalHook: Sendable {
         final class LateSignalEngine: TranscriptionEngine, Sendable {
             let hook: SignalHook
             init(hook: SignalHook) { self.hook = hook }
-            func transcribe(_ audio: URL, language: String, report: @escaping @Sendable (TranscriptionEvent) -> Void) async throws {
+            func transcribe(_ audio: URL, part: AudioPart, language: String, report: @escaping @Sendable (TranscriptionEvent) -> Void) async throws {
                 report(.result(result(0, 1, "全部。")))
                 hook.send(SIGINT)
             }
@@ -763,7 +768,7 @@ final class SignalHook: Sendable {
         let code = try await TranscribeRun.run(
             fileArgument: fixture.audio.path, language: "ja-JP", timestamps: false, toStandardOutput: false,
             engine: FakeEngine(Self.script), watchSignals: hook.install,
-            save: { (text, audio) throws(MeetrecError) in
+            save: { (text, audio, _) throws(MeetrecError) in
                 // Twice: during recognition the second signal would end the process.
                 hook.send(SIGINT)
                 hook.send(SIGTERM)

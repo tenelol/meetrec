@@ -1,0 +1,8 @@
+今日のアジェンダは、ロードマップのレビューとリリースの判断です。
+このタスクのプライオリティを上げて、今週のスプリントに入れましょう。
+ミーティングのあとで、フィードバックをスラックに書いておきます。
+ユーザーインタビューの結果を、ダッシュボードにまとめました。
+Samantha|Let me share my screen so everyone can see the dashboard.
+デプロイの前に、ステージング環境でテストをお願いします。
+Samantha|Sounds good, I will send the meeting notes by email this afternoon.
+オンボーディングの資料は、ノーションのページにあります。

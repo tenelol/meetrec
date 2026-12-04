@@ -18,9 +18,9 @@ public enum TranscriptionEvent: Sendable, Equatable {
 /// Speech recognition for one audio file. The seam between the command and the Speech
 /// framework, so the command's behaviour can be tested without a model.
 public protocol TranscriptionEngine: Sendable {
-    /// Returns when the whole file has been recognised and every result has been reported.
+    /// Returns when that part of the file has been recognised and every result has been reported.
     /// Cancelling the calling task stops recognition and makes this throw `CancellationError`.
-    func transcribe(_ audio: URL, language: String, report: @escaping @Sendable (TranscriptionEvent) -> Void) async throws
+    func transcribe(_ audio: URL, part: AudioPart, language: String, report: @escaping @Sendable (TranscriptionEvent) -> Void) async throws
 }
 
 public enum TranscriptionSupport {
@@ -46,7 +46,7 @@ public enum TranscriptionSupport {
 /// only network use is the one-time download of a language's model by macOS.
 @available(macOS 26.0, *)
 struct SpeechAnalyzerEngine: TranscriptionEngine {
-    func transcribe(_ audio: URL, language: String, report: @escaping @Sendable (TranscriptionEvent) -> Void) async throws {
+    func transcribe(_ audio: URL, part: AudioPart, language: String, report: @escaping @Sendable (TranscriptionEvent) -> Void) async throws {
         guard SpeechTranscriber.isAvailable else { throw MeetrecError.transcriptionUnavailable }
         guard let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: language)) else {
             throw MeetrecError.unsupportedLanguage(language, supported: await Self.supportedLanguages())
@@ -59,7 +59,13 @@ struct SpeechAnalyzerEngine: TranscriptionEngine {
         guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else {
             throw MeetrecError.transcriptionFailed("the speech model offers no audio format")
         }
-        let reader = try SpeechAudioReader(url: audio, outputFormat: format)
+        let reader: SpeechAudioReader
+        if part == .whole {
+            reader = try SpeechAudioReader(url: audio, outputFormat: format)
+        } else {
+            guard let sources = await RecordingSources.find(in: audio) else { throw MeetrecError.noSourceTracks(audio.path) }
+            reader = try SpeechAudioReader(source: TrackAudioSource(sources, part: part), outputFormat: format)
+        }
         report(.started(duration: reader.duration))
 
         // The analyzer pulls chunks as it needs them, so the file is never read ahead of
@@ -164,7 +170,9 @@ struct SpeechAnalyzerEngine: TranscriptionEngine {
     static func recognized(_ result: SpeechTranscriber.Result) -> RecognizedResult {
         let text = result.text
         let tokens = text.runs.map { run in
-            RecognizedResult.Token(String(text[run.range].characters), start: run.audioTimeRange.flatMap { Self.seconds($0.start) })
+            RecognizedResult.Token(
+                String(text[run.range].characters),
+                start: run.audioTimeRange.flatMap { Self.seconds($0.start) }, end: run.audioTimeRange.flatMap { Self.seconds($0.end) })
         }
         // A result without a usable range still carries text; it sorts to the front.
         let start = Self.seconds(result.range.start) ?? 0
