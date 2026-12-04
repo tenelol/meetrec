@@ -9,6 +9,7 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 out="${1:-$root/verification-output}"
 bin="$root/.build/release/meetrec"
 analyze="$root/.build/analyze"
+tracks="$root/.build/tracks"
 mkdir -p "$out"
 failures=0
 
@@ -38,6 +39,7 @@ record() {
 section "Builds"
 (cd "$root" && swift build 2>&1 | tail -1 && swift build -c release 2>&1 | tail -1)
 swiftc -O "$root/scripts/analyze.swift" -o "$analyze"
+swiftc -O "$root/scripts/tracks.swift" -o "$tracks"
 python3 "$root/scripts/make-tone.py" "$out/tone1k.wav" 1000 10 0.25
 
 section "System audio: 1 kHz tone at -12 dBFS for 10 s (plus microphone)"
@@ -54,6 +56,21 @@ check "no gaps inside the tone" "[[ $(field "$tone" gaps) == 0 ]]"
 check "no clipped samples" "[[ $(field "$(grep '^peak' <<<"$report")" clipped_samples:) == 0 ]]"
 check "no digital silence (microphone noise floor present)" "grep -q 'digital_silence: windows 0/' <<<\"\$report\""
 check "system and microphone both reported" "grep -Eq 'system -1[12]\\.[0-9] dBFS, microphone -[0-9.]+ dBFS' '$out/last.log'"
+
+section "Separate tracks: speech as system audio"
+say -v Kyoko -o "$out/speech.aiff" "おはようございます。今日の会議を始めます。まず先週の進捗から確認しましょう。資料は昨日のうちに共有してあります。"
+dir="$out/tracks"; rm -rf "$dir"
+status=$(record "$dir" 12 INT "afplay '$out/speech.aiff' &")
+report=$("$tracks" "$(newest "$dir")"); echo "$report"
+check "exit code 0" "[[ $status == 0 ]]"
+check "three audio tracks" "grep -q '^tracks: 3' <<<\"\$report\""
+check "the mix is the only enabled track, stereo" "grep -q '^track 1: enabled yes channels 2 rate 48000 title \"Mix\"' <<<\"\$report\" && [[ \$(grep -c 'enabled yes' <<<\"\$report\") == 1 ]]"
+check "microphone and system audio are mono tracks that players ignore" "grep -q '^track 2: enabled no channels 1 rate 48000 title \"Microphone\"' <<<\"\$report\" && grep -q '^track 3: enabled no channels 1 rate 48000 title \"System audio\"' <<<\"\$report\""
+sync=$(grep '^sync' <<<"$report")
+check "system track is in step with the mix (0 samples)" "[[ $(field "$sync" system_lag_samples_start) == 0 && $(field "$sync" system_lag_samples_end) == 0 ]]"
+check "mix = microphone + system (remainder below -20 dB)" "between $(field "$sync" remainder_db) -200 -20"
+check "tracks are equally long (within one AAC packet)" "between $(field "$sync" length_difference_samples) 0 1024"
+check "the first track is what one-track tools read (AAC stereo 48 kHz)" "'$analyze' '$(newest "$dir")' | grep -q 'codec: aac  channels: 2 sample_rate: 48000.0'"
 
 section "Silence: nothing playing (microphone only)"
 dir="$out/silence"; rm -rf "$dir"
@@ -92,6 +109,9 @@ status=$(record "$dir" 12 KILL)
 report=$("$analyze" "$(newest "$dir")" 2>&1) || true
 echo "$report" | grep -E '^duration|rror' || true
 check "SIGKILL: fragments written so far still decode (>= 5 s of 12 s)" "between $(field "$(grep '^duration' <<<"$report")" duration_s:) 5 12.5"
+report=$("$tracks" "$(newest "$dir")" 2>&1) || true
+echo "$report"
+check "SIGKILL: the source tracks decode as far as the mix" "[[ \$(grep -Ec '^track [123]: .* seconds ([5-9]|1[0-2])\.' <<<\"\$report\") == 3 ]]"
 
 section "Losing stderr and signals right at launch"
 # The reader of stderr exits after one line, so later writes fail with EPIPE (as after a

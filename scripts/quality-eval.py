@@ -5,6 +5,8 @@ a microphone/system pair should be transcribed. Uses the speech built by transcr
   quality-eval.py conditions <speech-dir> <out-dir>     the same speech under difficult conditions
   quality-eval.py preprocess <out-dir> <meetrec>        CER for every condition x preprocessing step
   quality-eval.py meeting <corpus-file> <out-dir>       a two-source meeting (me / remote) with echo and overlap
+  quality-eval.py meeting-long <out-dir> <variant> <minutes>   one variant repeated to a long call
+  quality-eval.py meeting-check <variant-dir> <transcript>     scores a --speakers --timestamps transcript
   quality-eval.py meeting-score <out-dir> <old meetrec> <new meetrec> <meetrec-pack>
                                                         mixed recognition (0.2.0) against per-source recognition
 
@@ -293,10 +295,50 @@ def meeting(corpus_file, out_dir):
         print(f"{name}: {length / RATE:.0f} s")
 
 
+def meeting_long(out_dir, variant, minutes):
+    """Repeats one variant until it is `minutes` long, as <variant>-<minutes>min."""
+    source = os.path.join(out_dir, variant)
+    reference = json.load(open(os.path.join(source, "reference.json"), encoding="utf-8"))
+    repeats = int(np.ceil(float(minutes) * 60 / reference["duration"]))
+    target = os.path.join(out_dir, f"{variant}-{minutes}min")
+    os.makedirs(target, exist_ok=True)
+    for name in ("mic", "system", "mix"):
+        write_float_wav(os.path.join(target, name + ".wav"), np.tile(read_float_wav(os.path.join(source, name + ".wav")), repeats))
+    turns = [{**t, "start": round(t["start"] + i * reference["duration"], 3), "end": round(t["end"] + i * reference["duration"], 3)}
+             for i in range(repeats) for t in reference["turns"]]
+    json.dump({"language": "ja-JP", "duration": reference["duration"] * repeats, "turns": turns},
+              open(os.path.join(target, "reference.json"), "w", encoding="utf-8"), ensure_ascii=False)
+    print(f"{target}: {reference['duration'] * repeats / 60:.1f} min")
+
+
+def score_speakers(turns, transcript):
+    """(CER of everything in time order, CER of me, CER of remote, lines on the wrong side, time order ok)
+    for a transcript made with --speakers --timestamps."""
+    import re
+    turns = sorted(turns, key=lambda t: t["start"])
+    text = lambda who: "".join(t["text"] for t in turns if who in (None, t["who"]))
+    lines = [re.match(r"\[(\d+):(\d+):(\d+)\] (Me|Remote): (.*)", line) for line in transcript.splitlines()]
+    assert all(lines), transcript[:300]
+    said = lambda label: "".join(m[5] for m in lines if label in (None, m[4]))
+    clean = lambda t: "".join(te.normalize_ja(t))
+    reference = {"Me": clean(text("me")), "Remote": clean(text("remote"))}
+    # On the wrong side: the other side's reference contains the line and its own does not.
+    wrong = [m[0] for m in lines if len(clean(m[5])) >= 4 and clean(m[5]) in reference["Remote" if m[4] == "Me" else "Me"]
+             and clean(m[5]) not in reference[m[4]]]
+    rate = lambda ref, hyp: te.error_rate("ja", ref, hyp)[0] * 100
+    times = [int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3]) for m in lines]
+    return rate(text(None), said(None)), rate(text("me"), said("Me")), rate(text("remote"), said("Remote")), wrong, times == sorted(times)
+
+
+def meeting_check(directory, transcript_file):
+    turns = json.load(open(os.path.join(directory, "reference.json"), encoding="utf-8"))["turns"]
+    everything, me, remote, wrong, ordered = score_speakers(turns, open(transcript_file, encoding="utf-8").read())
+    print(f"CER all {everything:.1f}%, me {me:.1f}%, remote {remote:.1f}%; lines on the wrong side: {len(wrong)}; time order {'ok' if ordered else 'BROKEN'}")
+
+
 def meeting_score(out_dir, old_meetrec, new_meetrec, pack):
     """0.2.0 (one mixed signal, no speakers) against 0.3.0 (a recording with separate
     sources, recognised per source). CER in percent."""
-    import re
     print(f"{'variant':<20}{'0.2.0 all':>10}{'0.3.0 all':>10}{'me':>7}{'remote':>8}   lines given to the wrong side")
     rows = {}
     for name in sorted(os.listdir(out_dir)):
@@ -304,28 +346,19 @@ def meeting_score(out_dir, old_meetrec, new_meetrec, pack):
         if not os.path.isfile(os.path.join(directory, "reference.json")):
             continue
         turns = sorted(json.load(open(os.path.join(directory, "reference.json"), encoding="utf-8"))["turns"], key=lambda t: t["start"])
-        text = lambda who: "".join(t["text"] for t in turns if who in (None, t["who"]))
         recording = os.path.join(directory, "recording.m4a")
         if os.path.exists(recording):
             os.remove(recording)
         subprocess.run([pack, os.path.join(directory, "mic.wav"), os.path.join(directory, "system.wav"), recording], check=True)
         old = transcribe(old_meetrec, os.path.join(directory, "mix.wav"))
-        new = transcribe(new_meetrec, recording, ["--speakers", "--timestamps"])
-        lines = [re.match(r"\[(\d+):(\d+):(\d+)\] (Me|Remote): (.*)", line) for line in new.splitlines()]
-        assert all(lines), new
-        said = lambda label: "".join(m[5] for m in lines if label in (None, m[4]))
-        # A line is on the wrong side when the other side's reference contains it and its own does not.
-        clean = lambda t: "".join(te.normalize_ja(t))
-        wrong = [m[0] for m in lines if len(clean(m[5])) >= 4 and clean(m[5]) in clean(text("remote" if m[4] == "Me" else "me"))
-                 and clean(m[5]) not in clean(text("me" if m[4] == "Me" else "remote"))]
-        rate = lambda reference, hypothesis: te.error_rate("ja", reference, hypothesis)[0] * 100
-        rows[name] = [rate(text(None), old), rate(text(None), said(None)), rate(text("me"), said("Me")), rate(text("remote"), said("Remote"))]
+        everything, me, remote, wrong, _ = score_speakers(turns, transcribe(new_meetrec, recording, ["--speakers", "--timestamps"]))
+        rows[name] = [te.error_rate("ja", "".join(t["text"] for t in turns), old)[0] * 100, everything, me, remote]
         print(f"{name:<20}{rows[name][0]:>10.1f}{rows[name][1]:>10.1f}{rows[name][2]:>7.1f}{rows[name][3]:>8.1f}   {len(wrong)}", flush=True)
     print(f"{'mean':<20}" + "".join(f"{np.mean([r[i] for r in rows.values()]):>{w}.1f}" for i, w in enumerate((10, 10, 7, 8))))
 
 
 if __name__ == "__main__":
-    commands = {"conditions": conditions, "preprocess": preprocess, "meeting": meeting, "meeting-score": meeting_score}
+    commands = {"conditions": conditions, "preprocess": preprocess, "meeting": meeting, "meeting-score": meeting_score, "meeting-long": meeting_long, "meeting-check": meeting_check}
     if len(sys.argv) < 2 or sys.argv[1] not in commands:
         sys.exit(__doc__)
     commands[sys.argv[1]](*sys.argv[2:])
