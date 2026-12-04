@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Builds and scores a test for telling several remote speakers apart (speaker diarization).
 
-  diarization-eval.py build <out-dir>              one "system audio" signal with three synthetic voices
+  diarization-eval.py build <out-dir>              one "system audio" signal with three synthetic voices (one Japanese, two English)
   diarization-eval.py score <out-dir> <segments.json>
 
 `segments.json` is a list of {"start", "end", "speaker"} in seconds, whatever labels the tool
@@ -14,13 +14,17 @@ import itertools, json, os, subprocess, sys, tempfile, wave
 import numpy as np
 
 RATE = 16_000
-VOICES = ["Kyoko", "Reed (日本語（日本）)", "Sandy (日本語（日本）)"]
+# `say` silently falls back to the default voice for a name it cannot use (the Japanese
+# Eloquence voices cannot write files), so build() checks that the voices really differ.
+# Diarization does not depend on the language; English voices stand in for more speakers.
+VOICES = ["Kyoko", "Samantha", "Daniel"]
 LINES = [
-    "おはようございます。今日の定例を始めます。", "よろしくお願いします。先週の作業から報告します。", "資料は共有フォルダーに置いてあります。",
-    "ありがとうございます。認証まわりの修正は終わりましたか。", "はい、昨日のうちにレビューまで終わっています。", "テスト環境への反映は今日の午後を予定しています。",
-    "わかりました。来週のリリースに間に合いそうですね。", "一点だけ、負荷試験の結果がまだ出ていません。", "それは私のほうで明日までに確認します。",
-    "お願いします。ほかに共有しておくことはありますか。", "監視のアラートが一件、誤検知でした。", "しきい値を見直しておきます。",
-    "では今日はここまでにします。お疲れ様でした。", "お疲れ様でした。", "失礼します。",
+    ["おはようございます。今日の定例を始めます。", "ありがとうございます。認証まわりの修正は終わりましたか。", "わかりました。来週のリリースに間に合いそうですね。",
+     "お願いします。ほかに共有しておくことはありますか。", "では今日はここまでにします。お疲れ様でした。"],
+    ["Thanks. I will start with last week's work.", "Yes, the review was finished yesterday.", "One thing: the load test results are not in yet.",
+     "One alert from monitoring was a false alarm.", "Thank you, see you next week."],
+    ["The documents are in the shared folder.", "We plan to deploy to the test environment this afternoon.", "I will check that by tomorrow.",
+     "I will adjust the threshold.", "Goodbye."],
 ]
 
 
@@ -34,11 +38,13 @@ def speak(voice, text):
 
 def build(out):
     os.makedirs(out, exist_ok=True)
+    probes = [speak(v, "one two three four five") for v in VOICES]
+    assert all(len(a) != len(b) or not np.array_equal(a, b) for a, b in itertools.combinations(probes, 2)), "voices are not distinct"
     audio, turns, t = [np.zeros(RATE, np.float32)], [], 1.0
     for round_ in range(4):  # about four minutes
-        for i, line in enumerate(LINES):
+        for i in range(15):
             who = (i + round_) % 3
-            samples = speak(VOICES[who], line)
+            samples = speak(VOICES[who], LINES[who][i // 3])
             turns.append({"start": round(t, 3), "end": round(t + len(samples) / RATE, 3), "speaker": who})
             gap = np.zeros(int(RATE * 0.6), np.float32)
             audio += [samples, gap]
