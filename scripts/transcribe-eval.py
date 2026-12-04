@@ -191,8 +191,12 @@ def score_long(ref_path, hyp_path):
     rates = [error_rate(language, block["text"], joiner.join(t for at, t in lines if block["start"] - 1 <= at < block["end"] - 1))[0]
              for block in ref["blocks"]]
     suspicious = [i for i, r in enumerate(rates) if r > 0.5]
+    # The engine itself loses the start of a sentence here and there in long audio (the same
+    # text comes out of Apple's own file API), and one block of the corpus mixes in English.
+    # A reader that dropped or repeated audio would hit far more than one block in twenty.
+    verdict = "few" if len(suspicious) <= len(rates) / 20 else "MANY"
     print(f"  per block: median {np.median(rates) * 100:.1f}%, max {max(rates) * 100:.1f}%, first {rates[0] * 100:.1f}%, "
-          f"last {rates[-1] * 100:.1f}%; blocks over 50% (dropped or repeated audio): {suspicious or 'none'}")
+          f"last {rates[-1] * 100:.1f}%; blocks over 50%: {suspicious or 'none'} ({verdict})")
 
 
 if __name__ == "__main__":

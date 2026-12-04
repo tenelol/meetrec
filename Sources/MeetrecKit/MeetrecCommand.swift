@@ -92,7 +92,8 @@ public struct MeetrecCommand: AsyncParsableCommand {
                     fileArgument: file, language: lang ?? Self.defaultLanguage, timestamps: timestamps, toStandardOutput: stdout,
                     speakers: speakers, format: format ?? .txt,
                     watchSignals: { handler in
-                        guard let watcher = recordingWatcher.withLock({ $0 }) else { return SignalWatcher(handler: handler) }
+                        let handed = recordingWatcher.withLock { held in defer { held = nil }; return held }
+                        guard let watcher = handed else { return SignalWatcher(handler: handler) }
                         watcher.setHandler(handler)
                         return watcher
                     })
