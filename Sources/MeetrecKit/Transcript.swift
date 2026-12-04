@@ -46,6 +46,13 @@ public struct Transcript: Sendable {
 
     public mutating func add(_ result: RecognizedResult) {
         guard result.isFinal else { return }
+        // Times that are not numbers cannot be ordered or printed; such a result goes first.
+        var result = result
+        if !result.start.isFinite { result.start = 0 }
+        if !result.end.isFinite { result.end = result.start }
+        for index in result.tokens.indices where result.tokens[index].start?.isFinite == false {
+            result.tokens[index].start = nil
+        }
         finalizedThrough = max(finalizedThrough, result.end)
         if let index = results.firstIndex(where: { abs($0.start - result.start) < 0.001 && abs($0.end - result.end) < 0.001 }) {
             results[index] = result

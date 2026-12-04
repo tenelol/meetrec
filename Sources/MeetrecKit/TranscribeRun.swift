@@ -8,12 +8,37 @@ enum TranscribeRun {
         var duration: Double?
         var download: Double?
         var released: [String] = []
+        var announcedReleases = 0
+    }
+
+    /// What the run is doing when a signal arrives.
+    enum Phase: Sendable {
+        case recognising
+        /// Writing the transcript file: stopping now would leave a temporary file behind.
+        case saving
+        /// Writing to standard output, which blocks for as long as the reader does not read.
+        case printing
+    }
+
+    enum SignalReaction: Equatable {
+        case cancelRecognition, exitNow, ignore
+    }
+
+    /// `count` is the number of signals received so far, including this one.
+    static func reaction(toSignal count: Int, during phase: Phase) -> SignalReaction {
+        switch phase {
+        // Nothing needs finalizing, so a second signal may end the process at once.
+        case .recognising: count > 1 ? .exitNow : .cancelRecognition
+        // Takes a moment and then the run is over; let it finish cleanly.
+        case .saving: .ignore
+        // No file is involved, and a stuck pipe must not make the process unstoppable.
+        case .printing: .exitNow
+        }
     }
 
     private struct Signals: Sendable {
         var received: [Int32] = []
-        /// Set while the transcript is written: stopping then would leave a temporary file.
-        var saving = false
+        var phase = Phase.recognising
     }
 
     /// Shared between the engine's callbacks and the status display.
@@ -30,7 +55,8 @@ enum TranscribeRun {
         currentDirectory: String = FileManager.default.currentDirectoryPath,
         engine: (any TranscriptionEngine)? = nil,
         watchSignals: (@escaping @Sendable (Int32) -> Void) -> AnyObject? = { SignalWatcher(handler: $0) },
-        writeStandardOutput: (String) -> Int32 = { FileDescriptorOutput.writeAll($0, to: STDOUT_FILENO) }
+        writeStandardOutput: (String) -> Int32 = { FileDescriptorOutput.writeAll($0, to: STDOUT_FILENO) },
+        save: (String, String) throws(MeetrecError) -> String = { (text, audio) throws(MeetrecError) in try TranscriptOutput.write(text, forAudio: audio) }
     ) async throws(MeetrecError) -> Int32 {
         signal(SIGPIPE, SIG_IGN)
         let audio = try TranscriptOutput.resolveInput(fileArgument, currentDirectory: currentDirectory)
@@ -55,12 +81,13 @@ enum TranscribeRun {
 
         let signals = Mutex(Signals())
         let watcher = watchSignals { number in
-            let (count, saving) = signals.withLock { $0.received.append(number); return ($0.received.count, $0.saving) }
-            // Saving takes a moment and then the run is over; let it finish cleanly.
-            guard !saving else { return }
-            // Nothing needs finalizing, so a second signal may end the process at once.
-            if count > 1 { _exit(128 + number) }
-            work.cancel()
+            let (count, phase) = signals.withLock { $0.received.append(number); return ($0.received.count, $0.phase) }
+            switch reaction(toSignal: count, during: phase) {
+            case .cancelRecognition: work.cancel()
+            // _exit: no atexit handlers; there is nothing to flush or finalize.
+            case .exitNow: _exit(128 + number)
+            case .ignore: break
+            }
         }
         let firstSignal = { signals.withLock { $0.received.first } }
         defer { withExtendedLifetime(watcher) {} }
@@ -70,14 +97,9 @@ enum TranscribeRun {
         let elapsed: @Sendable () -> String = { Console.elapsed(Double((ContinuousClock.now - started).components.seconds)) }
         let display = Task {
             var announcedDownload = false
-            var announcedReleases = 0
             while !Task.isCancelled {
-                let state = progress.withLock { ($0.duration, $0.download, $0.transcript.finalizedThrough, $0.released) }
-                for released in state.3.dropFirst(announcedReleases) {
-                    Console.line("Note: macOS keeps speech models for a limited number of languages per app. "
-                        + "Gave up the one for \(released) to make room; it is downloaded again when next used.")
-                }
-                announcedReleases = state.3.count
+                announceReleases(progress)
+                let state = progress.withLock { ($0.duration, $0.download, $0.transcript.finalizedThrough) }
                 if let duration = state.0 {
                     Console.status(Self.statusLine(done: state.2, duration: duration, elapsed: elapsed()))
                 } else if let fraction = state.1 {
@@ -96,6 +118,8 @@ enum TranscribeRun {
         let outcome = await withTaskCancellationHandler { await work.result } onCancel: { work.cancel() }
         display.cancel()
         await display.value
+        // The display may have stopped before it got to say this.
+        announceReleases(progress)
         if Console.isTerminal { Console.status("") }
 
         switch outcome {
@@ -112,7 +136,7 @@ enum TranscribeRun {
         // still means "stop". From here on signals are left for the save to finish.
         let stop = signals.withLock { state -> Int32? in
             if let number = state.received.first { return number }
-            state.saving = true
+            state.phase = toStandardOutput ? .printing : .saving
             return nil
         }
         if let stop { return cancelled(stop) }
@@ -123,9 +147,20 @@ enum TranscribeRun {
             let code = writeStandardOutput(text)
             guard code == 0 else { throw .cannotWriteTranscript("standard output", reason: String(cString: strerror(code))) }
         } else {
-            Console.line("Saved: \(try TranscriptOutput.write(text, forAudio: audio))")
+            Console.line("Saved: \(try save(text, audio))")
         }
         return 0
+    }
+
+    private static func announceReleases(_ progress: ProgressBox) {
+        let released = progress.withLock { state in
+            defer { state.announcedReleases = state.released.count }
+            return Array(state.released.dropFirst(state.announcedReleases))
+        }
+        for language in released {
+            Console.line("Note: macOS keeps speech models for a limited number of languages per app. "
+                + "Gave up the one for \(language) to make room; it is downloaded again when next used.")
+        }
     }
 
     private static func cancelled(_ number: Int32) -> Int32 {

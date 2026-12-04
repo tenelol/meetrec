@@ -485,7 +485,16 @@ private func readAll(_ url: URL) throws -> (samples: [Float], chunks: Int, reade
             #expect(!reader.isDigitalSilence(from: bad, to: 2))
             #expect(!reader.isDigitalSilence(from: 1, to: bad))
         }
+        // Before the start, far beyond the end, and values no Int can hold.
+        #expect(!reader.isDigitalSilence(from: -5, to: -1))
+        #expect(!reader.isDigitalSilence(from: -0.2, to: -0.2))
+        #expect(!reader.isDigitalSilence(from: 1e300, to: 1e300))
+        #expect(!reader.isDigitalSilence(from: -1e300, to: -1e20))
+        #expect(!reader.isDigitalSilence(from: 1e20, to: 1e21))
+        // A range that sticks out is judged on the part that was read.
         #expect(reader.isDigitalSilence(from: -5, to: 500))
+        #expect(reader.isDigitalSilence(from: -1e300, to: 1e300))
+        #expect(reader.isDigitalSilence(from: 4.9, to: 5.0))
     }
 
     @Test func silenceWindowsDoNotDriftAtRatesWithoutWholeFramesPer100ms() throws {
@@ -748,24 +757,32 @@ final class SignalHook: Sendable {
         }
     }
 
-    @Test func signalWhileTheTextIsPutTogetherSavesNothing() async throws {
-        // The engine has finished; the stop request arrives before the transcript is written.
+    @Test func signalsWhileTheFileIsSavedDoNotInterruptTheSave() async throws {
         let fixture = try Fixture()
         let hook = SignalHook()
-        final class Engine: TranscriptionEngine, Sendable {
-            func transcribe(_ audio: URL, language: String, report: @escaping @Sendable (TranscriptionEvent) -> Void) async throws {
-                report(.result(result(0, 1, "全部。")))
-            }
-        }
-        let run = Task {
-            try await TranscribeRun.run(
-                fileArgument: fixture.audio.path, language: "ja-JP", timestamps: false, toStandardOutput: true,
-                engine: Engine(), watchSignals: hook.install,
-                // Reached only when no signal was seen before saving; a signal from here on must not stop the save.
-                writeStandardOutput: { _ in hook.send(SIGINT); hook.send(SIGINT); return 0 })
-        }
-        // Two signals during the save neither kill the process nor turn success into "cancelled".
-        #expect(try await run.value == 0)
+        let code = try await TranscribeRun.run(
+            fileArgument: fixture.audio.path, language: "ja-JP", timestamps: false, toStandardOutput: false,
+            engine: FakeEngine(Self.script), watchSignals: hook.install,
+            save: { (text, audio) throws(MeetrecError) in
+                // Twice: during recognition the second signal would end the process.
+                hook.send(SIGINT)
+                hook.send(SIGTERM)
+                return try TranscriptOutput.write(text, forAudio: audio)
+            })
+        #expect(code == 0)
+        #expect(fixture.files == ["meeting.txt", "meeting.wav"])
+        #expect(try String(contentsOf: fixture.directory.appendingPathComponent("meeting.txt"), encoding: .utf8) == "前半です。\n後半です。\n")
+    }
+
+    @Test func reactionToSignalsDependsOnWhatTheRunIsDoing() {
+        #expect(TranscribeRun.reaction(toSignal: 1, during: .recognising) == .cancelRecognition)
+        #expect(TranscribeRun.reaction(toSignal: 2, during: .recognising) == .exitNow)
+        #expect(TranscribeRun.reaction(toSignal: 3, during: .recognising) == .exitNow)
+        // A temporary file exists only while saving, and saving ends by itself.
+        #expect(TranscribeRun.reaction(toSignal: 1, during: .saving) == .ignore)
+        #expect(TranscribeRun.reaction(toSignal: 5, during: .saving) == .ignore)
+        // A reader that stopped reading must not make meetrec unstoppable.
+        #expect(TranscribeRun.reaction(toSignal: 1, during: .printing) == .exitNow)
     }
 
     @Test func cancellingTheCallerStopsTheEngine() async throws {
@@ -829,6 +846,11 @@ final class SignalHook: Sendable {
         #expect(release(["ja-JP", "en-US", "fr-FR", "de-DE", "ko-KR"], "zh-CN") == "en-US")
         #expect(release(["en-US", "ja-JP", "fr-FR", "de-DE", "ko-KR", "it-IT"], "zh-CN") == "en-US")
         #expect(ModelReservations.localeToRelease(reserved: ["ja-JP"], requested: "en-US", limit: 1, keep: "ja-JP") == "ja-JP")
+        // Releasing one at a time until there is room ends, also when the limit shrank.
+        var reserved = ["ja-JP", "en-US", "fr-FR", "de-DE", "ko-KR", "it-IT", "es-ES"]
+        while let victim = release(reserved, "zh-CN") { reserved.removeAll { $0 == victim } }
+        #expect(reserved == ["ja-JP", "ko-KR", "it-IT", "es-ES"])
+        #expect(ModelReservations.localeToRelease(reserved: [], requested: "en-US", limit: 0) == nil)
     }
 
     @Test func timesThatAreNotNumbersNeverCrashTheFormatting() {
@@ -837,8 +859,11 @@ final class SignalHook: Sendable {
         #expect(Console.elapsed(-.infinity) == "00:00:00")
         #expect(Console.elapsed(1e300).hasSuffix(":46:40"))
         var transcript = Transcript()
-        transcript.add(result(0, 1, "a."))
-        #expect(transcript.text(timestamps: true) == "[00:00:00] a.\n")
+        transcript.add(result(5, 6, "b."))
+        transcript.add(RecognizedResult(start: .nan, end: .infinity, tokens: [Token("a.", start: .nan)]))
+        transcript.add(RecognizedResult(start: 7, end: .nan, tokens: [Token("c.", start: -.infinity)]))
+        #expect(transcript.text(timestamps: true) == "[00:00:00] a.\n[00:00:05] b.\n[00:00:07] c.\n")
+        #expect(transcript.finalizedThrough == 7)
     }
 
     @Test func transcriptionErrorsHaveMessageHintAndExitCode() {

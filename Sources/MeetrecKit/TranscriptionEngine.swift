@@ -117,13 +117,15 @@ struct SpeechAnalyzerEngine: TranscriptionEngine {
             throw MeetrecError.unsupportedLanguage(language, supported: await Self.supportedLanguages())
         }
         // macOS keeps models for a limited number of languages per app, and refuses a
-        // new one when that is used up. Give up one that is not needed now.
-        let reserved = await AssetInventory.reservedLocales
-        if let victim = ModelReservations.localeToRelease(
+        // new one when that is used up. Give up what is not needed now.
+        var reserved = await AssetInventory.reservedLocales
+        while let victim = ModelReservations.localeToRelease(
             reserved: reserved.map { $0.identifier(.bcp47) }, requested: language, limit: AssetInventory.maximumReservedLocales),
-            let reservedLocale = reserved.first(where: { $0.identifier(.bcp47) == victim }) {
-            await AssetInventory.release(reservedLocale: reservedLocale)
+            let index = reserved.firstIndex(where: { $0.identifier(.bcp47) == victim }) {
+            // false: macOS did not hold it after all. Stop instead of trying forever.
+            guard await AssetInventory.release(reservedLocale: reserved[index]) else { break }
             report(.releasedModel(language: victim))
+            reserved.remove(at: index)
         }
         do {
             guard let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) else { return }
@@ -180,7 +182,7 @@ enum ModelReservations {
     /// nil while there is room, or when the requested language already holds a place.
     /// The default language is kept as long as there is another choice.
     static func localeToRelease(reserved: [String], requested: String, limit: Int, keep: String = MeetrecCommand.defaultLanguage) -> String? {
-        guard reserved.count >= limit, !reserved.contains(requested) else { return nil }
+        guard limit > 0, reserved.count >= limit, !reserved.contains(requested) else { return nil }
         return reserved.first { $0 != keep } ?? reserved.first
     }
 }

@@ -70,16 +70,18 @@ public final class SpeechAudioReader {
         sampleRate = max(1, Int(source.sampleRate.rounded()))
     }
 
-    /// True when the audio between the two times (seconds) has been read and every sample
-    /// of it was zero. One window of margin on each side covers the few milliseconds the
-    /// rate converter shifts the engine's clock, so real sound is never classed as silence.
-    /// A range that is not finite, or not read yet, is not silence.
+    /// True when every sample between the two times (seconds) was zero, judged on the part
+    /// of that range that has been read. One window of margin on each side covers the few
+    /// milliseconds the rate converter shifts the engine's clock, so real sound is never
+    /// classed as silence. A range that is not finite, lies before the start, or lies
+    /// entirely in audio not read yet is not silence.
     public func isDigitalSilence(from start: Double, to end: Double) -> Bool {
-        guard start.isFinite, end.isFinite, start <= end else { return false }
-        let first = Int(max(0, start * 10)) - 1
-        let last = Int(min(end * 10, Double(audible.count))) + 1
-        guard !audible.isEmpty, first < audible.count else { return false }
-        return !audible[max(0, first)...min(last, audible.count - 1)].contains(true)
+        guard !audible.isEmpty, start.isFinite, end.isFinite, start <= end else { return false }
+        // Clamped as Double: converting an out-of-range value to Int would trap.
+        let lower = max(0, (start * 10).rounded(.down) - 1)
+        let upper = min(Double(audible.count - 1), (end * 10).rounded(.down) + 1)
+        guard lower <= upper else { return false }
+        return !audible[Int(lower)...Int(upper)].contains(true)
     }
 
     /// The next chunk, or nil after the last one.
@@ -119,7 +121,7 @@ public final class SpeechAudioReader {
             output[frame] = sum * scale
             // By time, not by a fixed frame count: 11,025 Hz has no whole number of frames per 100 ms.
             let window = (framesRead + frame) * 10 / sampleRate
-            if window == audible.count { audible.append(false) }
+            while audible.count <= window { audible.append(false) }
             if output[frame] != 0 { audible[window] = true }
         }
         framesRead += frames
