@@ -4,10 +4,15 @@ import Synchronization
 
 public struct MeetrecCommand: AsyncParsableCommand {
     public static let version = "0.1.0"
+    public static let defaultLanguage = "ja-JP"
 
     public static let configuration = CommandConfiguration(
         commandName: "meetrec",
-        abstract: "Record system audio and the microphone into one M4A file.",
+        abstract: "Record system audio and the microphone into one M4A file, or transcribe an audio file.",
+        usage: """
+            meetrec [<directory>]
+            meetrec --transcribe <file> [--lang <lang>] [--timestamps] [--stdout]
+            """,
         discussion: """
             Recording starts immediately and runs until you press Ctrl+C. The file is named \
             after the start time (for example 2026-12-03_17-10-00.m4a) and never overwrites \
@@ -15,6 +20,11 @@ public struct MeetrecCommand: AsyncParsableCommand {
 
             On first use macOS asks for microphone and system audio recording permission \
             for your terminal app.
+
+            With --transcribe, nothing is recorded. The speech in <file> is recognised on \
+            this Mac and saved as text next to it (meeting.m4a -> meeting.txt), without \
+            overwriting an existing file. macOS downloads the speech model for a language \
+            the first time it is used; after that no network is needed.
             """,
         version: version
     )
@@ -22,12 +32,42 @@ public struct MeetrecCommand: AsyncParsableCommand {
     @Argument(help: "Directory to save the recording in. Created if it does not exist. (default: current directory)")
     public var directory: String?
 
+    @Option(name: [.customShort("t"), .long], help: ArgumentHelp("Transcribe this audio file instead of recording.", valueName: "file"))
+    public var transcribe: String?
+
+    @Option(help: ArgumentHelp("Language spoken in the file, with --transcribe. (default: \(defaultLanguage))", valueName: "lang"))
+    public var lang: String?
+
+    @Flag(help: "Start each line with the time it was spoken, like [00:01:23], with --transcribe.")
+    public var timestamps = false
+
+    @Flag(help: "Print the transcript to standard output instead of saving a file, with --transcribe.")
+    public var stdout = false
+
     public init() {}
+
+    public func validate() throws {
+        if transcribe != nil {
+            guard directory == nil else {
+                throw ValidationError("Pass either a directory to record into or --transcribe <file>, not both.")
+            }
+        } else if lang != nil || timestamps || stdout {
+            throw ValidationError("--lang, --timestamps and --stdout only apply together with --transcribe <file>.")
+        }
+        if let lang, lang.trimmingCharacters(in: .whitespaces).isEmpty {
+            throw ValidationError("--lang needs a language such as ja-JP or en-US.")
+        }
+    }
 
     public func run() async throws {
         let code: Int32
         do {
-            code = try await RecordingRun.run(directoryArgument: directory)
+            if let transcribe {
+                code = try await TranscribeRun.run(
+                    fileArgument: transcribe, language: lang ?? Self.defaultLanguage, timestamps: timestamps, toStandardOutput: stdout)
+            } else {
+                code = try await RecordingRun.run(directoryArgument: directory)
+            }
         } catch {
             Console.error(error)
             code = error.exitCode

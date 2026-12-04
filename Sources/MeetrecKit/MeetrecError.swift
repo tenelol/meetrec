@@ -14,6 +14,16 @@ public enum MeetrecError: Error, Equatable, Sendable {
     case writerFailed(String)
     case nothingRecorded
     case deviceLost(String)
+    case inputNotFound(String)
+    case inputNotAFile(String)
+    case inputNotReadable(String)
+    case unreadableAudio(String, reason: String)
+    case transcriptionRequiresNewerOS(current: String)
+    case transcriptionUnavailable
+    case unsupportedLanguage(String, supported: [String])
+    case modelDownloadFailed(String, reason: String)
+    case transcriptionFailed(String)
+    case cannotWriteTranscript(String, reason: String)
 
     public var message: String {
         switch self {
@@ -41,6 +51,26 @@ public enum MeetrecError: Error, Equatable, Sendable {
             "No audio was captured, so no file was saved."
         case .deviceLost(let reason):
             "Recording stopped because the audio device became unavailable: \(reason)"
+        case .inputNotFound(let path):
+            "Audio file not found: \(path)"
+        case .inputNotAFile(let path):
+            "Not an audio file but a directory: \(path)"
+        case .inputNotReadable(let path):
+            "No permission to read the audio file: \(path)"
+        case .unreadableAudio(let path, let reason):
+            "Cannot read audio from: \(path) (\(reason))"
+        case .transcriptionRequiresNewerOS(let current):
+            "Transcription needs macOS 26 or later; this Mac runs macOS \(current)."
+        case .transcriptionUnavailable:
+            "On-device speech recognition is not available on this Mac."
+        case .unsupportedLanguage(let language, _):
+            "Language is not supported for transcription: \(language)"
+        case .modelDownloadFailed(let language, let reason):
+            "Could not download the speech model for \(language): \(reason)"
+        case .transcriptionFailed(let reason):
+            "Transcription failed: \(reason)"
+        case .cannotWriteTranscript(let path, let reason):
+            "Cannot write the transcript: \(path) (\(reason))"
         }
     }
 
@@ -67,6 +97,28 @@ public enum MeetrecError: Error, Equatable, Sendable {
             "Record for longer than a moment before stopping."
         case .deviceLost:
             "The audio recorded before the failure was saved. Reconnect the device and run meetrec again."
+        case .inputNotFound:
+            "Check the path. Relative paths are resolved against the current directory."
+        case .inputNotAFile:
+            "Pass the audio file itself to --transcribe."
+        case .inputNotReadable:
+            "Fix the file's permissions (ls -l <file>)."
+        case .unreadableAudio:
+            "Use an audio file macOS can decode, such as M4A, WAV, AIFF, CAF, MP3 or FLAC."
+        case .transcriptionRequiresNewerOS:
+            "Update macOS to transcribe. Recording works on this version."
+        case .transcriptionUnavailable:
+            "Transcription needs a Mac that supports Apple's on-device speech models (Apple silicon)."
+        case .unsupportedLanguage(_, let supported):
+            supported.isEmpty
+                ? "Pass a language macOS can transcribe to --lang, for example ja-JP or en-US."
+                : "Pass one of these to --lang: \(supported.joined(separator: ", "))"
+        case .modelDownloadFailed:
+            "The model is downloaded once by macOS and needs an internet connection and free disk space. Try again later."
+        case .transcriptionFailed:
+            "Try again. If it keeps failing, check that the file plays in QuickTime Player."
+        case .cannotWriteTranscript:
+            "Check free disk space and the directory's permissions, or use --stdout."
         }
     }
 
@@ -81,6 +133,16 @@ public enum MeetrecError: Error, Equatable, Sendable {
             69  // EX_UNAVAILABLE
         case .writerFailed, .nothingRecorded:
             74  // EX_IOERR
+        case .inputNotFound, .inputNotAFile, .inputNotReadable:
+            66  // EX_NOINPUT
+        case .unreadableAudio:
+            65  // EX_DATAERR
+        case .transcriptionRequiresNewerOS, .transcriptionUnavailable, .unsupportedLanguage, .modelDownloadFailed:
+            69  // EX_UNAVAILABLE
+        case .transcriptionFailed:
+            70  // EX_SOFTWARE
+        case .cannotWriteTranscript:
+            73  // EX_CANTCREAT
         }
     }
 
