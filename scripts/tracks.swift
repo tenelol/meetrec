@@ -37,13 +37,13 @@ for (index, track) in tracks.enumerated() {
     ])
     reader.add(output)
     guard reader.startReading() else { print("track \(index + 1): cannot decode (\(reader.error?.localizedDescription ?? "?"))"); exit(1) }
-    // First channel only: enough to compare the tracks with each other.
+    // Channels are averaged, as the recorder does for the separate system track.
     var samples: [Float] = []
     while let buffer = output.copyNextSampleBuffer() {
         guard let block = CMSampleBufferGetDataBuffer(buffer) else { continue }
         var data = [Float](repeating: 0, count: CMBlockBufferGetDataLength(block) / 4)
         data.withUnsafeMutableBytes { _ = CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: $0.count, destination: $0.baseAddress!) }
-        samples += stride(from: 0, to: data.count, by: channels).map { data[$0] }
+        samples += stride(from: 0, to: data.count, by: channels).map { start in data[start..<(start + channels)].reduce(0, +) / Float(channels) }
     }
     guard reader.status == .completed else { print("track \(index + 1): decoding failed (\(reader.error?.localizedDescription ?? "?"))"); exit(1) }
     let peak = samples.map(abs).max() ?? 0

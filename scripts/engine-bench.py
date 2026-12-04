@@ -8,8 +8,18 @@
           whisperkit:<whisperkit-cli>:<model folder>
 
 <speech-dir> is what transcribe-eval.py and quality-eval.py built (categories, conditions/,
-meeting/, long-ja-35min.wav). Every engine gets 16 kHz mono 16-bit WAV, one file per run, and
-is timed as a whole process (model loading included). Results go to <out-dir>/<name>/ and
+meeting/, long-ja-35min.wav). Every engine gets 16 kHz mono float WAV, one file per run, and
+is timed as a whole process.
+
+What the numbers do and do not say:
+- Time includes loading the model. whisper.cpp and WhisperKit load theirs in every run;
+  Apple's recognition lives in a system service that keeps its model between runs. For the
+  speed of recognition itself, look at the long file, where loading hardly counts.
+- Apple's recognition runs in that service, not in meetrec. Its CPU time and memory are
+  read from the service process (cpu = meetrec + service) and include whatever else the
+  service did in that time.
+- "apple" is meetrec as shipped, which drops what the engine returns for digital silence.
+  nothing-silence therefore tests that filter; nothing-noise tests the engines alike. Results go to <out-dir>/<name>/ and
 <out-dir>/<name>.json. Nothing here is part of meetrec; whisper.cpp and WhisperKit were built
 from source for the comparison only.
 """
@@ -26,19 +36,30 @@ def stamp(seconds):
     return f"[{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}]"
 
 
+def service_usage():
+    """(resident bytes, CPU seconds so far) of Apple's speech recognition service."""
+    memory, cpu = 0, 0.0
+    out = subprocess.run(["ps", "-axo", "rss=,time=,comm="], capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        if "localspeechrecognition" in line:
+            rss, used = line.split()[:2]
+            parts = [float(p) for p in used.replace("-", ":").split(":")]
+            memory += int(rss) * 1024
+            cpu += sum(p * 60 ** i for i, p in enumerate(reversed(parts)))
+    return memory, cpu
+
+
 def service_memory(stop, peak):
     """Apple's recognition runs in a system service; its memory is not in the caller's."""
     while not stop.is_set():
-        out = subprocess.run(["ps", "-axo", "rss=,comm="], capture_output=True, text=True).stdout
-        for line in out.splitlines():
-            if "localspeechrecognition" in line:
-                peak[0] = max(peak[0], int(line.split()[0]) * 1024)
+        peak[0] = max(peak[0], service_usage()[0])
         stop.wait(0.3)
 
 
 def run(command, watch_service=False):
     """Returns (stdout, seconds, cpu seconds, peak bytes of the process, peak bytes of the speech service)."""
     stop, peak = threading.Event(), [0]
+    service_cpu = service_usage()[1] if watch_service else 0
     if watch_service:
         threading.Thread(target=service_memory, args=(stop, peak), daemon=True).start()
     start = time.time()
@@ -49,6 +70,8 @@ def run(command, watch_service=False):
         raise RuntimeError(f"{command[0]} failed: {result.stderr[-2000:]}")
     memory = int(re.search(r"(\d+)\s+maximum resident set size", result.stderr)[1])
     cpu = sum(float(x) for x in re.search(r"([\d.]+) user\s+([\d.]+) sys", result.stderr).groups())
+    if watch_service:
+        cpu += max(service_usage()[1] - service_cpu, 0)
     return result.stdout, seconds, cpu, memory, peak[0]
 
 
@@ -78,8 +101,10 @@ def transcribe(engine, wav, language, work):
 
 def as_16k(path, work):
     out = os.path.join(work, os.path.splitext(os.path.basename(path))[0] + ".wav")
-    subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", path, out], check=True)
-    return out
+    # Float, so that very quiet speech is not also coarsened to a few bits.
+    subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEF32@16000", "-c", "1", path, out], check=True)
+    info = subprocess.run(["afinfo", out], capture_output=True, text=True).stdout
+    return out, float(re.search(r"estimated duration: ([\d.]+)", info)[1])
 
 
 def tests(speech):
@@ -127,8 +152,7 @@ def main(speech, out, engines):
         results = {}
         print(f"== {name}")
         for test, group, wav, language, reference, starts in tests(speech):
-            audio = as_16k(wav, work)
-            duration = os.path.getsize(audio) / 32000
+            audio, duration = as_16k(wav, work)
             text, seconds, cpu, memory, service = transcribe(engine, audio, language, work)
             os.remove(audio)
             open(os.path.join(work, test + ".txt"), "w", encoding="utf-8").write(text)

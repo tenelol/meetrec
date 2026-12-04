@@ -62,13 +62,14 @@ def score(out, segments_file):
     segments = json.load(open(segments_file))
     labels = sorted({s["speaker"] for s in segments})
     step = 0.01
-    n = int(max(t["end"] for t in turns) / step) + 1
+    n = int(max([t["end"] for t in turns] + [s["end"] for s in segments]) / step) + 1
     truth = np.full(n, -1)
     for t in turns:
         truth[int(t["start"] / step):int(t["end"] / step)] = t["speaker"]
     found = np.full(n, -1)
     for s in segments:
-        found[int(s["start"] / step):int(s["end"] / step)] = labels.index(s["speaker"])
+        # (Where a tool reports two speakers at once, the later segment counts.)
+        found[max(int(s["start"] / step), 0):max(int(s["end"] / step), 0)] = labels.index(s["speaker"])
     speech = truth >= 0
     overlap = np.array([[np.sum((truth == v) & (found == l)) for l in range(len(labels))] for v in range(3)])
     best = 0

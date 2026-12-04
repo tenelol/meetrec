@@ -160,6 +160,7 @@ section "Two sources: a call with a local and a remote side (see quality-eval.py
 # Headphones or loudspeakers, speech that overlaps, a quiet microphone, echo that distorts,
 # moves or sits in noise. Each variant is packed into a recording file as the recorder writes it.
 if [[ ! -f "$out/meeting/headset/mic.wav" ]]; then python3 "$quality_py" meeting "$root/scripts/meeting-corpus/ja-standup.txt" "$out/meeting"; fi
+failures_before_meeting=$failures
 for directory in "$out"/meeting/*/; do
     name="$(basename "$directory")"
     [[ -f "$directory/reference.json" ]] || continue
@@ -173,7 +174,7 @@ for directory in "$out"/meeting/*/; do
     # Echo that overlaps local speech can leave a fragment behind; one short line is tolerated.
     if ! below "$all" 10 || [[ $wrong -gt 1 ]] || ! grep -q 'time order ok' <<<"$result"; then fail "$name"; fi
 done
-check "every variant: at most 10% CER, at most one line on the wrong side, time order kept" "[[ \$failures == $failures ]]"
+check "every variant: at most 10% CER, at most one line on the wrong side, time order kept" "[[ \$failures == \$failures_before_meeting ]]"
 sample="$work/speakers.m4a"
 "$bin" -t "$sample" --stdout >"$work/plain.txt" 2>/dev/null
 check "without --speakers the same sentences come out unnamed" "[[ \$(wc -l <'$work/plain.txt') == \$(wc -l <'$work/speakers.speakers.txt') ]] && ! grep -Eq '^(Me|Remote): ' '$work/plain.txt'"
