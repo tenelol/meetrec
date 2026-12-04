@@ -1,31 +1,47 @@
 import Foundation
 
+/// One captured frame: the stereo mix people listen to, and each source on its own so that
+/// a transcription can tell who spoke. All four are taken from the same IO cycle, so they
+/// share one timeline to the sample.
+public enum CaptureFrame {
+    public static let channels = 4
+    public static let mixLeft = 0
+    public static let mixRight = 1
+    public static let microphone = 2
+    public static let system = 3
+}
+
 /// Real-time safe mixing primitives. They only touch the pointers passed in.
 public enum Mixer {
     /// Samples up to this magnitude pass through unchanged.
     public static let clipKnee: Float = 0.8
 
-    /// Adds an interleaved source with any channel count into an interleaved stereo output.
-    /// Mono goes to both sides; for more than two channels the first two are used as L/R.
+    /// Adds an interleaved source with any channel count into a capture frame buffer.
+    /// In the stereo mix, mono goes to both sides; for more than two channels the first two
+    /// are used as L/R. The source's own channel gets the mean of the channels the mix uses.
     @inline(__always)
     public static func accumulate(
         _ source: UnsafePointer<Float>,
         channels: Int,
         frames: Int,
-        gain: Float = 1,
-        into output: UnsafeMutablePointer<Float>
+        intoFrames output: UnsafeMutablePointer<Float>,
+        sourceChannel: Int
     ) {
         guard channels > 0 else { return }
+        let width = CaptureFrame.channels
         if channels == 1 {
             for frame in 0..<frames {
-                let sample = source[frame] * gain
-                output[2 * frame] += sample
-                output[2 * frame + 1] += sample
+                let sample = source[frame]
+                output[width * frame + CaptureFrame.mixLeft] += sample
+                output[width * frame + CaptureFrame.mixRight] += sample
+                output[width * frame + sourceChannel] += sample
             }
         } else {
             for frame in 0..<frames {
-                output[2 * frame] += source[frame * channels] * gain
-                output[2 * frame + 1] += source[frame * channels + 1] * gain
+                let left = source[frame * channels], right = source[frame * channels + 1]
+                output[width * frame + CaptureFrame.mixLeft] += left
+                output[width * frame + CaptureFrame.mixRight] += right
+                output[width * frame + sourceChannel] += (left + right) * 0.5
             }
         }
     }

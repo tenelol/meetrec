@@ -31,15 +31,18 @@ import Testing
     }
 
     @Test func accumulateMapsChannels() {
-        var output = [Float](repeating: 0, count: 4)
-        Mixer.accumulate([0.1, 0.2], channels: 1, frames: 2, into: &output)
-        #expect(output == [0.1, 0.1, 0.2, 0.2])
-        Mixer.accumulate([0.5, -0.5, 0.25, -0.25], channels: 2, frames: 2, into: &output)
-        for (actual, expected) in zip(output, [0.6, -0.4, 0.45, -0.05] as [Float]) { #expect(abs(actual - expected) < 1e-6) }
+        // Frames are [mix left, mix right, microphone, system].
+        var output = [Float](repeating: 0, count: 8)
+        Mixer.accumulate([0.1, 0.2], channels: 1, frames: 2, intoFrames: &output, sourceChannel: CaptureFrame.microphone)
+        #expect(output == [0.1, 0.1, 0.1, 0, 0.2, 0.2, 0.2, 0])
+        Mixer.accumulate([0.5, -0.5, 0.25, -0.75], channels: 2, frames: 2, intoFrames: &output, sourceChannel: CaptureFrame.system)
+        for (actual, expected) in zip(output, [0.6, -0.4, 0.1, 0, 0.45, -0.55, 0.2, -0.25] as [Float]) { #expect(abs(actual - expected) < 1e-6) }
         // More than two channels: first two are L/R, the rest are ignored.
-        var surround = [Float](repeating: 0, count: 2)
-        Mixer.accumulate([0.1, 0.2, 0.9, 0.9], channels: 4, frames: 1, into: &surround)
-        #expect(surround == [0.1, 0.2])
+        var surround = [Float](repeating: 0, count: 4)
+        Mixer.accumulate([0.1, 0.3, 0.9, 0.9], channels: 4, frames: 1, intoFrames: &surround, sourceChannel: CaptureFrame.system)
+        #expect(surround == [0.1, 0.3, 0, 0.2])
+        Mixer.accumulate([0.5], channels: 0, frames: 1, intoFrames: &surround, sourceChannel: CaptureFrame.system)
+        #expect(surround == [0.1, 0.3, 0, 0.2])
     }
 }
 
@@ -65,9 +68,9 @@ import Testing
     }
 }
 
-@Suite struct StereoRingBufferTests {
+@Suite struct FrameRingBufferTests {
     @Test func readsBackWhatWasWritten() {
-        let ring = StereoRingBuffer(capacityFrames: 8)
+        let ring = FrameRingBuffer(capacityFrames: 8, channels: 2)
         #expect(ring.write([1, 2, 3, 4, 5, 6], count: 3) == 3)
         #expect(ring.availableFrames == 3)
         #expect(readAll(ring) == [1, 2, 3, 4, 5, 6])
@@ -75,7 +78,7 @@ import Testing
     }
 
     @Test func wrapsAroundWithoutCorruption() {
-        let ring = StereoRingBuffer(capacityFrames: 4)
+        let ring = FrameRingBuffer(capacityFrames: 4, channels: 2)
         var next: Float = 0
         var expected: Float = 0
         for _ in 0..<1000 {
@@ -89,7 +92,7 @@ import Testing
     }
 
     @Test func rejectsFramesThatDoNotFit() {
-        let ring = StereoRingBuffer(capacityFrames: 4)
+        let ring = FrameRingBuffer(capacityFrames: 4, channels: 2)
         #expect(ring.write([Float](repeating: 1, count: 12), count: 6) == 4)
         #expect(ring.write([9, 9], count: 1) == 0)
         #expect(ring.writeSilence(count: 1) == 0)
@@ -99,7 +102,7 @@ import Testing
     }
 
     @Test func partialReadKeepsTheRest() {
-        let ring = StereoRingBuffer(capacityFrames: 4)
+        let ring = FrameRingBuffer(capacityFrames: 4, channels: 2)
         ring.write([1, 1, 2, 2, 3, 3], count: 3)
         var output = [Float](repeating: 0, count: 4)
         #expect(ring.read(into: &output, maxFrames: 2) == 2)
@@ -109,7 +112,7 @@ import Testing
 
     /// Producer and consumer on different threads must never lose, duplicate or reorder frames.
     @Test func concurrentProducerAndConsumerPreserveOrder() async {
-        let ring = StereoRingBuffer(capacityFrames: 256)
+        let ring = FrameRingBuffer(capacityFrames: 256, channels: 2)
         let total = 400_000
         let producer = Task.detached {
             var next = 0

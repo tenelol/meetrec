@@ -2,7 +2,8 @@ import CoreAudio
 import Synchronization
 
 /// The work done on the real-time IO thread for each callback: mix microphone and
-/// system audio into stereo, keep the timeline continuous, and hand frames to the ring.
+/// system audio into stereo, keep each of them separately as well (see `CaptureFrame`),
+/// keep the timeline continuous, and hand frames to the ring.
 ///
 /// Everything is preallocated, so `process` never allocates, locks or does I/O.
 /// Statistics are exposed through atomics for the non-real-time side.
@@ -20,7 +21,7 @@ public final class CaptureProcessor: @unchecked Sendable {
     }
 
     public let sampleRate: Double
-    public let ring: StereoRingBuffer
+    public let ring: FrameRingBuffer
     let layout: Layout
     let maxGapFrames: Int
 
@@ -41,9 +42,9 @@ public final class CaptureProcessor: @unchecked Sendable {
     public init(sampleRate: Double, layout: Layout, bufferSeconds: Double = 10, maxGapSeconds: Double = 2) {
         self.sampleRate = sampleRate
         self.layout = layout
-        ring = StereoRingBuffer(capacityFrames: Int(sampleRate * bufferSeconds))
+        ring = FrameRingBuffer(capacityFrames: Int(sampleRate * bufferSeconds))
         maxGapFrames = Int(sampleRate * maxGapSeconds)
-        scratch = .allocate(capacity: chunkFrames * StereoRingBuffer.channels)
+        scratch = .allocate(capacity: chunkFrames * CaptureFrame.channels)
     }
 
     deinit {
@@ -88,12 +89,14 @@ public final class CaptureProcessor: @unchecked Sendable {
         var offset = 0
         while offset < frames {
             let count = min(chunkFrames, frames - offset)
-            scratch.update(repeating: 0, count: count * StereoRingBuffer.channels)
-            mix(buffers[layout.systemBuffer], offset: offset, frames: count, peak: systemPeakBits)
+            scratch.update(repeating: 0, count: count * CaptureFrame.channels)
+            mix(buffers[layout.systemBuffer], offset: offset, frames: count, peak: systemPeakBits, channel: CaptureFrame.system)
             for index in layout.microphoneBuffers {
-                mix(buffers[index], offset: offset, frames: count, peak: microphonePeakBits)
+                mix(buffers[index], offset: offset, frames: count, peak: microphonePeakBits, channel: CaptureFrame.microphone)
             }
-            Mixer.softClip(scratch, count: count * StereoRingBuffer.channels)
+            // The separate sources go through the same limiter: several microphone streams
+            // can add up beyond full scale just like the mix.
+            Mixer.softClip(scratch, count: count * CaptureFrame.channels)
             let stored = ring.write(scratch, count: count)
             if stored < count { droppedFrameCount.add(count - stored, ordering: .releasing) }
             offset += count
@@ -110,12 +113,12 @@ public final class CaptureProcessor: @unchecked Sendable {
     }
 
     @inline(__always)
-    private func mix(_ buffer: AudioBuffer, offset: Int, frames: Int, peak: borrowing Atomic<UInt32>) {
+    private func mix(_ buffer: AudioBuffer, offset: Int, frames: Int, peak: borrowing Atomic<UInt32>, channel: Int) {
         let channels = Int(buffer.mNumberChannels)
         guard Self.frameCount(buffer) != .max, let data = buffer.mData?.assumingMemoryBound(to: Float.self) else { return }
         let source = data + offset * channels
         updatePeak(peak, Mixer.peak(source, channels: channels, frames: frames))
-        Mixer.accumulate(source, channels: channels, frames: frames, into: scratch)
+        Mixer.accumulate(source, channels: channels, frames: frames, intoFrames: scratch, sourceChannel: channel)
     }
 
     @inline(__always)

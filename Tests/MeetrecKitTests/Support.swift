@@ -42,10 +42,23 @@ func feed(
     feed(processor, streams: [.init(samples: microphone, channels: microphoneChannels), .init(samples: system, channels: systemChannels)], sampleTime: sampleTime)
 }
 
-func readAll(_ ring: StereoRingBuffer) -> [Float] {
-    var output = [Float](repeating: 0, count: ring.availableFrames * 2)
-    let frames = output.withUnsafeMutableBufferPointer { ring.read(into: $0.baseAddress!, maxFrames: $0.count / 2) }
-    return Array(output.prefix(frames * 2))
+/// Everything in the ring, all channels interleaved.
+func readFrames(_ ring: FrameRingBuffer) -> [Float] {
+    var output = [Float](repeating: 0, count: ring.availableFrames * ring.channels)
+    let frames = output.withUnsafeMutableBufferPointer { ring.read(into: $0.baseAddress!, maxFrames: $0.count / ring.channels) }
+    return Array(output.prefix(frames * ring.channels))
+}
+
+/// The stereo mix of everything in a capture ring (or all of a plain stereo ring).
+func readAll(_ ring: FrameRingBuffer) -> [Float] {
+    let frames = readFrames(ring)
+    guard ring.channels == CaptureFrame.channels else { return frames }
+    return stride(from: 0, to: frames.count, by: CaptureFrame.channels).flatMap { [frames[$0 + CaptureFrame.mixLeft], frames[$0 + CaptureFrame.mixRight]] }
+}
+
+/// One channel of interleaved capture frames.
+func channel(_ index: Int, of frames: [Float]) -> [Float] {
+    stride(from: index, to: frames.count, by: CaptureFrame.channels).map { frames[$0] }
 }
 
 func makeProcessor(sampleRate: Double = 48_000, bufferSeconds: Double = 10) -> CaptureProcessor {
@@ -61,15 +74,31 @@ func sine(frequency: Double, sampleRate: Double, frames: Int, amplitude: Float =
     return samples
 }
 
-func pcmBuffer(_ samples: [Float], sampleRate: Double) -> AVAudioPCMBuffer {
-    let buffer = AVAudioPCMBuffer(pcmFormat: AudioFormats.stereo(sampleRate: sampleRate), frameCapacity: AVAudioFrameCount(samples.count / 2))!
-    buffer.frameLength = AVAudioFrameCount(samples.count / 2)
-    buffer.floatChannelData![0].update(from: samples, count: samples.count)
+/// Capture frames whose mix is the given interleaved stereo signal. The microphone channel
+/// carries its left side and the system channel its right side, unless given.
+func pcmBuffer(_ samples: [Float], sampleRate: Double, microphone: [Float]? = nil, system: [Float]? = nil) -> AVAudioPCMBuffer {
+    let frames = samples.count / 2
+    let buffer = AVAudioPCMBuffer(pcmFormat: AudioFormats.capture(sampleRate: sampleRate), frameCapacity: AVAudioFrameCount(max(frames, 1)))!
+    buffer.frameLength = AVAudioFrameCount(frames)
+    let data = buffer.floatChannelData![0]
+    for frame in 0..<frames {
+        data[4 * frame + CaptureFrame.mixLeft] = samples[2 * frame]
+        data[4 * frame + CaptureFrame.mixRight] = samples[2 * frame + 1]
+        data[4 * frame + CaptureFrame.microphone] = microphone?[frame] ?? samples[2 * frame]
+        data[4 * frame + CaptureFrame.system] = system?[frame] ?? samples[2 * frame + 1]
+    }
     return buffer
 }
 
+/// All channels of a capture buffer, interleaved.
+func frames(of buffer: AVAudioPCMBuffer) -> [Float] {
+    Array(UnsafeBufferPointer(start: buffer.floatChannelData![0], count: Int(buffer.frameLength) * Int(buffer.format.channelCount)))
+}
+
+/// The stereo mix of a capture buffer.
 func samples(of buffer: AVAudioPCMBuffer) -> [Float] {
-    Array(UnsafeBufferPointer(start: buffer.floatChannelData![0], count: Int(buffer.frameLength) * 2))
+    let all = frames(of: buffer)
+    return stride(from: 0, to: all.count, by: CaptureFrame.channels).flatMap { [all[$0 + CaptureFrame.mixLeft], all[$0 + CaptureFrame.mixRight]] }
 }
 
 /// Dominant frequency of a mono signal by counting zero crossings.
@@ -190,7 +219,9 @@ final class FakeCapture: @unchecked Sendable {
     }
 }
 
-func eventually(timeout: Duration = .seconds(3), _ condition: @Sendable () async -> Bool) async -> Bool {
+// The timeout only matters when the condition never comes true; it is generous because the
+// signal-processing tests can keep every core busy for seconds.
+func eventually(timeout: Duration = .seconds(15), _ condition: @Sendable () async -> Bool) async -> Bool {
     let deadline = ContinuousClock.now.advanced(by: timeout)
     while ContinuousClock.now < deadline {
         if await condition() { return true }

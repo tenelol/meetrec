@@ -1,16 +1,27 @@
 @preconcurrency import AVFoundation
 
-/// Format shared by the capture side and the file writer: interleaved stereo Float32.
+/// Formats shared by the capture side and the file writer: interleaved Float32.
 public enum AudioFormats {
     /// Sample rate of every recording file, whatever the device runs at.
     public static let outputSampleRate: Double = 48_000
+
+    /// `CaptureFrame` frames: what travels from the IO thread to the file writer.
+    public static func capture(sampleRate: Double) -> AVAudioFormat {
+        // More than two channels need a layout; these are not loudspeaker positions.
+        let layout = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | UInt32(CaptureFrame.channels))!
+        return AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, interleaved: true, channelLayout: layout)
+    }
+
+    public static func mono(sampleRate: Double) -> AVAudioFormat {
+        AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: true)!
+    }
 
     public static func stereo(sampleRate: Double) -> AVAudioFormat {
         AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 2, interleaved: true)!
     }
 }
 
-/// Streams interleaved stereo audio from the capture sample rate to the output rate.
+/// Streams capture frames from the capture sample rate to the output rate.
 /// Passes buffers through untouched when the rates already match. Not real-time:
 /// used on the writer side only.
 public final class RateConverter {
@@ -20,8 +31,8 @@ public final class RateConverter {
     private var finished = false
 
     public init(inputSampleRate: Double, outputSampleRate: Double = AudioFormats.outputSampleRate) throws(MeetrecError) {
-        inputFormat = AudioFormats.stereo(sampleRate: inputSampleRate)
-        outputFormat = AudioFormats.stereo(sampleRate: outputSampleRate)
+        inputFormat = AudioFormats.capture(sampleRate: inputSampleRate)
+        outputFormat = AudioFormats.capture(sampleRate: outputSampleRate)
         if inputSampleRate == outputSampleRate {
             converter = nil
         } else {

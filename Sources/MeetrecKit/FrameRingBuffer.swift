@@ -1,24 +1,24 @@
 import Synchronization
 
-/// Lock-free single-producer/single-consumer ring of interleaved stereo Float32 frames.
+/// Lock-free single-producer/single-consumer ring of interleaved Float32 frames.
 ///
 /// The producer is the real-time audio thread, so `write` and `writeSilence` never
 /// allocate, lock or block. Storage is fixed at init, so memory does not grow with
 /// recording length.
-public final class StereoRingBuffer: @unchecked Sendable {
-    public static let channels = 2
-
+public final class FrameRingBuffer: @unchecked Sendable {
+    public let channels: Int
     public let capacityFrames: Int
     private let storage: UnsafeMutablePointer<Float>
     // Monotonic frame counters; 64-bit, so they cannot wrap in any realistic recording.
     private let written = Atomic<Int>(0)
     private let read = Atomic<Int>(0)
 
-    public init(capacityFrames: Int) {
-        precondition(capacityFrames > 0)
+    public init(capacityFrames: Int, channels: Int = CaptureFrame.channels) {
+        precondition(capacityFrames > 0 && channels > 0)
         self.capacityFrames = capacityFrames
-        storage = .allocate(capacity: capacityFrames * Self.channels)
-        storage.initialize(repeating: 0, count: capacityFrames * Self.channels)
+        self.channels = channels
+        storage = .allocate(capacity: capacityFrames * channels)
+        storage.initialize(repeating: 0, count: capacityFrames * channels)
     }
 
     deinit {
@@ -33,7 +33,7 @@ public final class StereoRingBuffer: @unchecked Sendable {
     @discardableResult
     public func write(_ frames: UnsafePointer<Float>, count: Int) -> Int {
         copyIn(count: count) { destination, sourceOffset, length in
-            destination.update(from: frames + sourceOffset * Self.channels, count: length * Self.channels)
+            destination.update(from: frames + sourceOffset * channels, count: length * channels)
         }
     }
 
@@ -41,7 +41,7 @@ public final class StereoRingBuffer: @unchecked Sendable {
     @discardableResult
     public func writeSilence(count: Int) -> Int {
         copyIn(count: count) { destination, _, length in
-            destination.update(repeating: 0, count: length * Self.channels)
+            destination.update(repeating: 0, count: length * channels)
         }
     }
 
@@ -55,8 +55,8 @@ public final class StereoRingBuffer: @unchecked Sendable {
         while copied < count {
             let position = (readIndex + copied) % capacityFrames
             let length = min(count - copied, capacityFrames - position)
-            (destination + copied * Self.channels)
-                .update(from: storage + position * Self.channels, count: length * Self.channels)
+            (destination + copied * channels)
+                .update(from: storage + position * channels, count: length * channels)
             copied += length
         }
         read.store(readIndex + count, ordering: .releasing)
@@ -76,7 +76,7 @@ public final class StereoRingBuffer: @unchecked Sendable {
         while copied < accepted {
             let position = (writeIndex + copied) % capacityFrames
             let length = min(accepted - copied, capacityFrames - position)
-            body(storage + position * Self.channels, copied, length)
+            body(storage + position * channels, copied, length)
             copied += length
         }
         written.store(writeIndex + accepted, ordering: .releasing)

@@ -219,7 +219,7 @@ public actor Recorder {
             session.stop()
             throw error
         }
-        readBuffer = AVAudioPCMBuffer(pcmFormat: AudioFormats.stereo(sampleRate: rate), frameCapacity: 4096)
+        readBuffer = AVAudioPCMBuffer(pcmFormat: AudioFormats.capture(sampleRate: rate), frameCapacity: 4096)
         self.session = session
         seenDroppedFrames = 0
         lastCallbacks = 0
@@ -369,7 +369,7 @@ public actor Recorder {
         seenDroppedFrames = dropped
         while missing > 0 {
             let count = min(missing, Int(readBuffer.frameCapacity))
-            destination.update(repeating: 0, count: count * StereoRingBuffer.channels)
+            destination.update(repeating: 0, count: count * CaptureFrame.channels)
             readBuffer.frameLength = AVAudioFrameCount(count)
             for buffer in try converter.convert(readBuffer) { try append(buffer) }
             paddedFrames += Int((Double(count) * AudioFormats.outputSampleRate / processor.sampleRate).rounded())
@@ -386,14 +386,14 @@ public actor Recorder {
     /// Appends silence at the output rate.
     private func appendSilence(frames: Int) throws(MeetrecError) {
         var remaining = frames
-        let format = AudioFormats.stereo(sampleRate: AudioFormats.outputSampleRate)
+        let format = AudioFormats.capture(sampleRate: AudioFormats.outputSampleRate)
         while remaining > 0 {
             let count = min(remaining, 4096)
             guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)) else {
                 throw .writerFailed("cannot allocate silence buffer")
             }
             buffer.frameLength = AVAudioFrameCount(count)
-            buffer.floatChannelData![0].update(repeating: 0, count: count * StereoRingBuffer.channels)
+            buffer.floatChannelData![0].update(repeating: 0, count: count * CaptureFrame.channels)
             try append(buffer)
             paddedFrames += count
             remaining -= count
