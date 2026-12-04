@@ -3,7 +3,7 @@ import Foundation
 import Synchronization
 
 public struct MeetrecCommand: AsyncParsableCommand {
-    public static let version = "0.2.0"
+    public static let version = "0.3.0"
     public static let defaultLanguage = "ja-JP"
 
     public static let configuration = CommandConfiguration(
