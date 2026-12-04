@@ -236,7 +236,9 @@ import Testing
     /// describe that, not the earlier failed attempt.
     @Test func startTimeoutAfterReopeningReportsTheCurrentProblem() async {
         var options = Self.fastOptions()
-        options.startTimeout = .milliseconds(400)
+        // Long enough for the device change below to arrive first, even when the other
+        // suites keep every core busy.
+        options.startTimeout = .seconds(2)
         let capture = FakeCapture([.success(FakeSession()), .failure(.noInputDevice), .success(FakeSession())])
         let sink = FakeSink()
         let recorder = Recorder(options: options, captureFactory: capture.factory, makeSink: sink.factory)

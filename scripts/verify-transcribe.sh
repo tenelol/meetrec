@@ -48,6 +48,7 @@ check "English conversation is at most 5% WER" "below $(rate "$(python3 "$eval_p
 
 section "Formats, sample rates, channels and noise (ja-business)"
 python3 "$eval_py" variants "$out/ja-business.wav" "$work/variants" >/dev/null
+variant_failures=$failures
 for file in "$work"/variants/ja-business*; do
     name="$(basename "$file")"
     status=0
@@ -57,7 +58,7 @@ for file in "$work"/variants/ja-business*; do
     case "$name" in *noise0db*) limit=15 ;; *) limit=8 ;; esac
     if [[ $status != 0 ]] || ! below "$(rate "$result")" "$limit"; then fail "$name"; fi
 done
-pass "all variants processed (limits: 8% CER, 15% at 0 dB SNR)"
+check "all variants processed (limits: 8% CER, 15% at 0 dB SNR)" "[[ $failures == $variant_failures ]]"
 
 section "A recording made by meetrec itself (system audio playing ja-business)"
 mkdir "$work/recorded"
@@ -135,7 +136,8 @@ for signal in INT TERM; do
     pid=$!
     sleep 3
     start=$(now)
-    kill "-$signal" "$pid"
+    # If the Mac is fast enough to have finished already, the checks below report it.
+    kill "-$signal" "$pid" || true
     status=0; wait "$pid" || status=$?
     took=$(python3 -c "print(round($(now) - $start, 2))")
     tail -1 "$work/cancel.err"
@@ -145,6 +147,9 @@ for signal in INT TERM; do
 done
 
 section "No network access from meetrec (model already installed)"
+# This denies the network to the meetrec process only. Recognition itself runs in a macOS
+# service (localspeechrecognition), which the sandbox does not cover: it shows that meetrec
+# sends nothing, not that the Mac as a whole is offline.
 status=0
 sandbox-exec -p '(version 1)(allow default)(deny network*)' "$bin" -t "$out/ja-daily.wav" --stdout >"$work/offline.txt" 2>"$work/offline.err" || status=$?
 check "transcribes with network access denied to the process" "[[ $status == 0 ]] && cmp -s '$work/offline.txt' '$work/stdout.out'"

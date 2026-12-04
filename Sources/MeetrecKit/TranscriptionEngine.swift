@@ -1,4 +1,5 @@
 @preconcurrency import AVFoundation
+import CoreMedia
 import Foundation
 import Speech
 import Synchronization
@@ -10,6 +11,8 @@ public enum TranscriptionEvent: Sendable, Equatable {
     /// Recognition is starting on audio of this length in seconds.
     case started(duration: Double)
     case result(RecognizedResult)
+    /// The model of another language was given up to make room for this one.
+    case releasedModel(language: String)
 }
 
 /// Speech recognition for one audio file. The seam between the command and the Speech
@@ -46,12 +49,11 @@ struct SpeechAnalyzerEngine: TranscriptionEngine {
     func transcribe(_ audio: URL, language: String, report: @escaping @Sendable (TranscriptionEvent) -> Void) async throws {
         guard SpeechTranscriber.isAvailable else { throw MeetrecError.transcriptionUnavailable }
         guard let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: language)) else {
-            let supported = await SpeechTranscriber.supportedLocales.map { $0.identifier(.bcp47) }.sorted()
-            throw MeetrecError.unsupportedLanguage(language, supported: supported)
+            throw MeetrecError.unsupportedLanguage(language, supported: await Self.supportedLanguages())
         }
         // No volatile results: only text the engine has settled on is ever reported.
         let transcriber = SpeechTranscriber(locale: locale, transcriptionOptions: [], reportingOptions: [], attributeOptions: [.audioTimeRange])
-        try await installModel(for: transcriber, language: locale.identifier(.bcp47), report: report)
+        try await installModel(for: transcriber, locale: locale, report: report)
         try Task.checkCancellation()
 
         guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else {
@@ -65,31 +67,41 @@ struct SpeechAnalyzerEngine: TranscriptionEngine {
         let input = AudioInput(reader)
         let stream = AsyncThrowingStream<AnalyzerInput, any Error>(unfolding: { try input.next() })
         let analyzer = SpeechAnalyzer(modules: [transcriber])
-        let collector = Task {
-            for try await result in transcriber.results {
-                let recognized = Self.recognized(result)
-                // The engine makes up a word ("あ", "はい") for a stretch of pure digital
-                // silence. Nothing was said there, so such a result is not reported.
-                guard input.hasSound(from: recognized.start, to: recognized.end) else { continue }
-                report(.result(recognized))
-            }
-        }
         do {
             try await withTaskCancellationHandler {
-                if let end = try await analyzer.analyzeSequence(stream) {
-                    try await analyzer.finalizeAndFinish(through: end)
-                } else {
-                    await analyzer.cancelAndFinishNow()
+                // Both halves live in one group: if either fails the other is stopped, and
+                // neither outlives this function.
+                try await withThrowingTaskGroup(of: Void.self) { group in
+                    group.addTask {
+                        for try await result in transcriber.results {
+                            let recognized = Self.recognized(result)
+                            // The engine makes up a word ("あ", "はい") for a stretch of pure
+                            // digital silence. Nothing was said there, so it is not reported.
+                            if input.isDigitalSilence(from: recognized.start, to: recognized.end) { continue }
+                            report(.result(recognized))
+                        }
+                    }
+                    group.addTask {
+                        if let end = try await analyzer.analyzeSequence(stream) {
+                            try await analyzer.finalizeAndFinish(through: end)
+                        } else {
+                            await analyzer.cancelAndFinishNow()
+                        }
+                    }
+                    do {
+                        // Results are complete only when their sequence has ended.
+                        for try await _ in group {}
+                    } catch {
+                        group.cancelAll()
+                        await analyzer.cancelAndFinishNow()
+                        throw error
+                    }
                 }
-                // Results are complete only when the sequence has ended.
-                try await collector.value
             } onCancel: {
-                collector.cancel()
+                // The handler cannot await; the group above still waits for the analyzer to stop.
                 Task { await analyzer.cancelAndFinishNow() }
             }
         } catch {
-            collector.cancel()
-            await analyzer.cancelAndFinishNow()
             if Task.isCancelled { throw CancellationError() }
             throw input.failure ?? error
         }
@@ -97,10 +109,22 @@ struct SpeechAnalyzerEngine: TranscriptionEngine {
         if let failure = input.failure { throw failure }
     }
 
-    private func installModel(for transcriber: SpeechTranscriber, language: String, report: @escaping @Sendable (TranscriptionEvent) -> Void) async throws {
+    private func installModel(for transcriber: SpeechTranscriber, locale: Locale, report: @escaping @Sendable (TranscriptionEvent) -> Void) async throws {
+        let language = locale.identifier(.bcp47)
         let status = await AssetInventory.status(forModules: [transcriber])
         guard status != .installed else { return }
-        guard status != .unsupported else { throw MeetrecError.unsupportedLanguage(language, supported: []) }
+        guard status != .unsupported else {
+            throw MeetrecError.unsupportedLanguage(language, supported: await Self.supportedLanguages())
+        }
+        // macOS keeps models for a limited number of languages per app, and refuses a
+        // new one when that is used up. Give up one that is not needed now.
+        let reserved = await AssetInventory.reservedLocales
+        if let victim = ModelReservations.localeToRelease(
+            reserved: reserved.map { $0.identifier(.bcp47) }, requested: language, limit: AssetInventory.maximumReservedLocales),
+            let reservedLocale = reserved.first(where: { $0.identifier(.bcp47) == victim }) {
+            await AssetInventory.release(reservedLocale: reservedLocale)
+            report(.releasedModel(language: victim))
+        }
         do {
             guard let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) else { return }
             report(.downloadingModel(fraction: 0))
@@ -111,24 +135,53 @@ struct SpeechAnalyzerEngine: TranscriptionEngine {
                     try? await Task.sleep(for: .milliseconds(500))
                 }
             }
-            defer { poll.cancel() }
-            try await withTaskCancellationHandler {
-                try await request.downloadAndInstall()
-            } onCancel: {
-                progress.cancel()
+            let outcome: Result<Void, any Error>
+            do {
+                try await withTaskCancellationHandler {
+                    try await request.downloadAndInstall()
+                } onCancel: {
+                    progress.cancel()
+                }
+                outcome = .success(())
+            } catch {
+                outcome = .failure(error)
             }
+            poll.cancel()
+            await poll.value
+            try outcome.get()
         } catch {
             if Task.isCancelled { throw CancellationError() }
             throw MeetrecError.modelDownloadFailed(language, reason: error.localizedDescription)
         }
     }
 
+    private static func supportedLanguages() async -> [String] {
+        await SpeechTranscriber.supportedLocales.map { $0.identifier(.bcp47) }.sorted()
+    }
+
     static func recognized(_ result: SpeechTranscriber.Result) -> RecognizedResult {
         let text = result.text
         let tokens = text.runs.map { run in
-            RecognizedResult.Token(String(text[run.range].characters), start: run.audioTimeRange?.start.seconds)
+            RecognizedResult.Token(String(text[run.range].characters), start: run.audioTimeRange.flatMap { Self.seconds($0.start) })
         }
-        return RecognizedResult(start: result.range.start.seconds, end: result.range.end.seconds, isFinal: result.isFinal, tokens: tokens)
+        // A result without a usable range still carries text; it sorts to the front.
+        let start = Self.seconds(result.range.start) ?? 0
+        return RecognizedResult(start: start, end: Self.seconds(result.range.end) ?? start, isFinal: result.isFinal, tokens: tokens)
+    }
+
+    /// nil for the invalid, indefinite and infinite times CMTime can express.
+    static func seconds(_ time: CMTime) -> Double? {
+        time.isNumeric && time.seconds.isFinite ? time.seconds : nil
+    }
+}
+
+/// Which language model to give up when macOS will not keep one more.
+enum ModelReservations {
+    /// nil while there is room, or when the requested language already holds a place.
+    /// The default language is kept as long as there is another choice.
+    static func localeToRelease(reserved: [String], requested: String, limit: Int, keep: String = MeetrecCommand.defaultLanguage) -> String? {
+        guard reserved.count >= limit, !reserved.contains(requested) else { return nil }
+        return reserved.first { $0 != keep } ?? reserved.first
     }
 }
 
@@ -148,7 +201,9 @@ private final class AudioInput: Sendable {
     }
 
     var failure: MeetrecError? { state.withLock { $0.failure } }
-    func hasSound(from start: Double, to end: Double) -> Bool { state.withLock { $0.reader.hasSound(from: start, to: end) } }
+    func isDigitalSilence(from start: Double, to end: Double) -> Bool {
+        state.withLock { $0.reader.isDigitalSilence(from: start, to: end) }
+    }
 
     func next() throws -> AnalyzerInput? {
         try Task.checkCancellation()

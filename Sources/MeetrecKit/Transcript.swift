@@ -39,21 +39,19 @@ public struct Transcript: Sendable {
     }
 
     private var results: [RecognizedResult] = []
+    /// End of the audio covered by final results so far.
+    public private(set) var finalizedThrough: Double = 0
 
     public init() {}
 
     public mutating func add(_ result: RecognizedResult) {
         guard result.isFinal else { return }
+        finalizedThrough = max(finalizedThrough, result.end)
         if let index = results.firstIndex(where: { abs($0.start - result.start) < 0.001 && abs($0.end - result.end) < 0.001 }) {
             results[index] = result
         } else {
             results.append(result)
         }
-    }
-
-    /// End of the audio covered by final results so far.
-    public var finalizedThrough: Double {
-        results.map(\.end).max() ?? 0
     }
 
     /// One line per sentence, in audio order.
@@ -74,13 +72,15 @@ public struct Transcript: Sendable {
     /// Splits a result at sentence boundaries. Each sentence starts at the time the engine
     /// gave for its first piece; the result's own start is the fallback.
     static func sentences(of result: RecognizedResult) -> [Line] {
-        let text = result.tokens.map(\.text).joined()
+        // One line per sentence: a line break inside the text would start a line without a time.
+        let pieces = result.tokens.map { $0.text.replacing(/[\r\n\u{2028}\u{2029}]/, with: " ") }
+        let text = pieces.joined()
         // Where each token begins in `text`, to find the token a sentence starts in.
         var tokenStarts: [(offset: Int, time: Double?)] = []
         var offset = 0
-        for token in result.tokens {
+        for (token, piece) in zip(result.tokens, pieces) {
             tokenStarts.append((offset, token.start))
-            offset += token.text.utf16.count
+            offset += piece.utf16.count
         }
 
         let tokenizer = NLTokenizer(unit: .sentence)
@@ -94,7 +94,9 @@ public struct Transcript: Sendable {
             // that of the first spoken piece.
             let leading = sentence.prefix { $0.isWhitespace }.utf16.count
             let from = text.utf16.distance(from: text.utf16.startIndex, to: range.lowerBound) + leading
-            let to = text.utf16.distance(from: text.utf16.startIndex, to: range.upperBound)
+            // The tokenizer counts the space after a sentence as part of it; the next
+            // sentence's first token may start with that space and must not lend its time.
+            let to = from + trimmed.utf16.count
             let time = tokenStarts.enumerated().first { index, token in
                 let tokenEnd = index + 1 < tokenStarts.count ? tokenStarts[index + 1].offset : offset
                 return tokenEnd > from && token.offset < to && token.time != nil

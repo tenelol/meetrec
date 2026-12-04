@@ -37,7 +37,7 @@ private func result(_ start: Double, _ end: Double, _ text: String, final: Bool 
 
     @Test(arguments: [
         ["-t"], ["-t", "a.m4a", "dir"], ["dir", "--transcribe", "a.m4a"], ["--lang", "en-US"], ["--timestamps"], ["--stdout"],
-        ["dir", "--stdout"], ["-t", "a.m4a", "--lang"], ["-t", "a.m4a", "--lang", " "], ["-t", "a.m4a", "-t", "b.m4a", "extra"],
+        ["dir", "--stdout"], ["-t", "a.m4a", "--lang"], ["-t", "a.m4a", "--lang", " "], ["-t", "a.m4a", "--lang", "\n"], ["-t", ""],
     ])
     func invalidCombinationsAreUsageErrors(arguments: [String]) {
         do {
@@ -131,6 +131,33 @@ private func result(_ start: Double, _ end: Double, _ text: String, final: Bool 
         #expect(transcript.text(timestamps: true) == "[00:00:00] Good morning, everyone.\n[00:00:05] Version 2.5 is out.\n[00:00:08] Thanks.\n")
     }
 
+    @Test func untimedSentenceDoesNotBorrowTheTimeOfTheNextOne() {
+        // The tokenizer counts the space after "Hello." as part of that sentence, and the next
+        // token starts with that same space.
+        var transcript = Transcript()
+        transcript.add(RecognizedResult(start: 2, end: 9, tokens: [Token("Hello."), Token(" Thanks.", start: 8.0)]))
+        #expect(transcript.lines == [.init(start: 2, text: "Hello."), .init(start: 8, text: "Thanks.")])
+    }
+
+    @Test func lineBreaksInsideAResultDoNotBreakTheLineFormat() {
+        var transcript = Transcript()
+        transcript.add(RecognizedResult(start: 5, end: 9, tokens: [Token("一行目の\n続きです。", start: 5), Token("\r\n二つ目です。", start: 7)]))
+        let text = transcript.text(timestamps: true)
+        // Where the sentence tokenizer splits is its business; every line must carry a time.
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).dropLast()
+        #expect(lines.allSatisfy { $0.hasPrefix("[00:00:05] ") || $0.hasPrefix("[00:00:07] ") })
+        #expect(lines.last == "[00:00:07] 二つ目です。")
+        #expect(lines.map { $0.dropFirst(11) }.joined() == "一行目の続きです。二つ目です。")
+    }
+
+    @Test func progressFollowsTheFurthestFinalResult() {
+        var transcript = Transcript()
+        transcript.add(result(10, 20, "b."))
+        transcript.add(result(0, 10, "a."))
+        transcript.add(result(20, 25, "c", final: false))
+        #expect(transcript.finalizedThrough == 20)
+    }
+
     @Test func missingTokenTimesFallBackToTheResultStart() {
         var transcript = Transcript()
         transcript.add(RecognizedResult(start: 42, end: 50, tokens: [Token("時間のない結果です。"), Token("二つ目です。")]))
@@ -212,7 +239,9 @@ private func result(_ start: Double, _ end: Double, _ text: String, final: Bool 
         #expect(try String(contentsOfFile: saved, encoding: .utf8) == "一行目。\n二行目。\n")
         #expect(try FileManager.default.contentsOfDirectory(atPath: directory).sorted() == ["日本語 の 会議.m4a", "日本語 の 会議.txt"])
         #expect(try Data(contentsOf: URL(fileURLWithPath: audio)) == Data("audio".utf8))
-        #expect(try FileManager.default.attributesOfItem(atPath: saved)[.posixPermissions] as? Int == 0o644)
+        // Same permissions as any file created here, whatever the umask is.
+        let permissions = { (path: String) in try FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as? Int }
+        #expect(try permissions(saved) == permissions(audio))
     }
 
     @Test func existingFilesAreNeverOverwritten() throws {
@@ -226,6 +255,49 @@ private func result(_ start: Double, _ end: Double, _ text: String, final: Bool 
         #expect(try String(contentsOfFile: directory + "/meeting.txt", encoding: .utf8) == "mine")
         #expect(try String(contentsOfFile: saved, encoding: .utf8) == "new")
         #expect(try TranscriptOutput.write("newer", forAudio: audio) == directory + "/meeting-4.txt")
+    }
+
+    @Test func fallbackForFileSystemsWithoutExclusiveRenameAlsoNeverOverwrites() throws {
+        let directory = try makeTemporaryDirectory().path
+        let audio = directory + "/meeting.m4a"
+        try Data("mine".utf8).write(to: URL(fileURLWithPath: directory + "/meeting.txt"))
+        try FileManager.default.createSymbolicLink(atPath: directory + "/meeting-2.txt", withDestinationPath: "/nonexistent/target")
+        let saved = try TranscriptOutput.write("new", forAudio: audio, place: TranscriptOutput.placeByClaiming)
+        #expect(saved == directory + "/meeting-3.txt")
+        #expect(try String(contentsOfFile: directory + "/meeting.txt", encoding: .utf8) == "mine")
+        #expect(try String(contentsOfFile: saved, encoding: .utf8) == "new")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: directory).sorted() == ["meeting-2.txt", "meeting-3.txt", "meeting.txt"])
+    }
+
+    @Test func failureToPlaceTheFileRemovesTheTemporaryFile() throws {
+        let directory = try makeTemporaryDirectory().path
+        do {
+            _ = try TranscriptOutput.write("text", forAudio: directory + "/meeting.m4a", place: { _, _ in ENOSPC })
+            Issue.record("expected an error")
+        } catch {
+            #expect(error == .cannotWriteTranscript(directory + "/meeting.txt", reason: "No space left on device"))
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: directory).isEmpty)
+    }
+
+    @Test func writeAllReportsTheErrnoOfAClosedDescriptorAndWritesLargeTextThroughAPipe() throws {
+        var descriptors: [Int32] = [0, 0]
+        #expect(pipe(&descriptors) == 0)
+        let text = String(repeating: "文字起こし。\n", count: 20_000)  // larger than the pipe buffer
+        let reader = FileHandle(fileDescriptor: descriptors[0], closeOnDealloc: true)
+        let received = Mutex(Data())
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            let data = reader.readDataToEndOfFile()
+            received.withLock { $0 = data }
+            done.signal()
+        }
+        #expect(FileDescriptorOutput.writeAll(text, to: descriptors[1]) == 0)
+        close(descriptors[1])
+        done.wait()
+        #expect(received.withLock { $0 } == Data(text.utf8))
+        #expect(FileDescriptorOutput.writeAll("x", to: descriptors[1]) == EBADF)
+        #expect(FileDescriptorOutput.writeAll("", to: -1) == 0)
     }
 
     @Test func audioFileNamedLikeItsTranscriptIsNotReplaced() throws {
@@ -376,10 +448,10 @@ private func readAll(_ url: URL) throws -> (samples: [Float], chunks: Int, reade
         try writeAudio(url, sampleRate: 44_100, channels: [[Float](repeating: 0, count: 44_100)])
         let (samples, _, reader) = try readAll(url)
         #expect(samples.allSatisfy { $0 == 0 })
-        #expect(!reader.hasSound(from: 0, to: 1))
+        #expect(reader.isDigitalSilence(from: 0, to: 1))
     }
 
-    @Test(arguments: [16_000.0, 44_100, 48_000])
+    @Test(arguments: [11_025.0, 16_000, 44_100, 48_000])
     func knowsWhichStretchesAreDigitalSilence(rate: Double) throws {
         // 3 s silence, 2 s of a very quiet tone, 40 s silence, one single non-zero sample, 5 s silence.
         let zeros = { (seconds: Double) in [Float](repeating: 0, count: Int(rate * seconds)) }
@@ -388,17 +460,57 @@ private func readAll(_ url: URL) throws -> (samples: [Float], chunks: Int, reade
         let url = try makeTemporaryDirectory().appendingPathComponent("gaps.wav")
         try writeAudio(url, sampleRate: rate, channels: [zeros(3) + tone(440, sampleRate: rate, seconds: 2, amplitude: 0.001) + zeros(40) + blip + zeros(5)])
         let reader = try readAll(url).reader
-        #expect(!reader.hasSound(from: 0.42, to: 2.9))
-        #expect(reader.hasSound(from: 0, to: 3.2))
-        #expect(reader.hasSound(from: 3.5, to: 4.5))
-        #expect(reader.hasSound(from: 4.9, to: 20))
-        #expect(!reader.hasSound(from: 5.2, to: 44.9))
-        #expect(reader.hasSound(from: 45.4, to: 45.6))
-        #expect(!reader.hasSound(from: 46.2, to: 51))
-        // Beyond the end and inverted ranges are simply silent.
-        #expect(!reader.hasSound(from: 60, to: 70))
-        #expect(!reader.hasSound(from: 4, to: 3))
-        #expect(reader.hasSound(from: -5, to: 500))
+        #expect(reader.isDigitalSilence(from: 0.42, to: 2.7))
+        #expect(!reader.isDigitalSilence(from: 0, to: 3.2))
+        #expect(!reader.isDigitalSilence(from: 3.5, to: 4.5))
+        #expect(!reader.isDigitalSilence(from: 4.9, to: 20))
+        #expect(reader.isDigitalSilence(from: 5.3, to: 45.2))
+        #expect(!reader.isDigitalSilence(from: 45.45, to: 45.55))
+        #expect(reader.isDigitalSilence(from: 46.2, to: 51))
+        // A result right next to sound is kept: the converter shifts the engine's clock slightly.
+        #expect(!reader.isDigitalSilence(from: 2.95, to: 2.99))
+        #expect(!reader.isDigitalSilence(from: 5.01, to: 5.05))
+    }
+
+    @Test func rangesThatAreNotReadOrNotFiniteAreNeverCalledSilence() throws {
+        let url = try makeTemporaryDirectory().appendingPathComponent("silence.wav")
+        try writeAudio(url, sampleRate: 16_000, channels: [[Float](repeating: 0, count: 16_000 * 5)])
+        let unread = try SpeechAudioReader(url: url, outputFormat: engineFormat)
+        #expect(!unread.isDigitalSilence(from: 0, to: 1))
+        let reader = try readAll(url).reader
+        #expect(reader.isDigitalSilence(from: 1, to: 2))
+        #expect(!reader.isDigitalSilence(from: 60, to: 70))
+        #expect(!reader.isDigitalSilence(from: 4, to: 3))
+        for bad in [Double.nan, .infinity, -.infinity] {
+            #expect(!reader.isDigitalSilence(from: bad, to: 2))
+            #expect(!reader.isDigitalSilence(from: 1, to: bad))
+        }
+        #expect(reader.isDigitalSilence(from: -5, to: 500))
+    }
+
+    @Test func silenceWindowsDoNotDriftAtRatesWithoutWholeFramesPer100ms() throws {
+        // 10 minutes at 11,025 Hz (1102.5 frames per 100 ms) with a 50 ms blip at 590 s.
+        let rate = 11_025.0
+        var samples = [Float](repeating: 0, count: Int(rate * 600))
+        for frame in Int(rate * 590)..<Int(rate * 590.05) { samples[frame] = 0.2 }
+        let url = try makeTemporaryDirectory().appendingPathComponent("drift.wav")
+        try writeAudio(url, sampleRate: rate, channels: [samples])
+        let reader = try readAll(url).reader
+        #expect(!reader.isDigitalSilence(from: 589.95, to: 590.1))
+        #expect(reader.isDigitalSilence(from: 580, to: 589.8))
+        #expect(reader.isDigitalSilence(from: 590.3, to: 599))
+    }
+
+    @Test func engineFormatThatIsNotMonoIsAnErrorNotACrash() throws {
+        let url = try makeTemporaryDirectory().appendingPathComponent("tone.wav")
+        try writeAudio(url, sampleRate: 16_000, channels: [tone(440, sampleRate: 16_000, seconds: 1)])
+        let stereo = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 2, interleaved: true)!
+        do {
+            _ = try SpeechAudioReader(url: url, outputFormat: stereo)
+            Issue.record("expected an error")
+        } catch {
+            guard case .unreadableAudio = error else { Issue.record("unexpected \(error)"); return }
+        }
     }
 
     @Test func filesThatAreNotAudioAreRejected() throws {
@@ -497,7 +609,7 @@ final class SignalHook: Sendable {
         let code = try await TranscribeRun.run(
             fileArgument: "定例 会議.wav", language: "ja-JP", timestamps: false, toStandardOutput: false,
             currentDirectory: fixture.directory.path, engine: engine, watchSignals: { _ in nil },
-            writeStandardOutput: { _ in Issue.record("nothing may go to stdout"); return true })
+            writeStandardOutput: { _ in Issue.record("nothing may go to stdout"); return 0 })
         #expect(code == 0)
         #expect(fixture.files == ["定例 会議.txt", "定例 会議.wav"])
         #expect(try String(contentsOf: fixture.directory.appendingPathComponent("定例 会議.txt"), encoding: .utf8) == "前半です。\n後半です。\n")
@@ -512,7 +624,7 @@ final class SignalHook: Sendable {
         let code = try await TranscribeRun.run(
             fileArgument: fixture.audio.path, language: "en-US", timestamps: true, toStandardOutput: true,
             engine: FakeEngine(Self.script), watchSignals: { _ in nil },
-            writeStandardOutput: { text in printed.withLock { $0.append(text) }; return true })
+            writeStandardOutput: { text in printed.withLock { $0.append(text) }; return 0 })
         #expect(code == 0)
         #expect(printed.withLock { $0 } == ["[00:00:00] 前半です。\n[00:00:30] 後半です。\n"])
         #expect(fixture.files == ["meeting.wav"])
@@ -524,7 +636,7 @@ final class SignalHook: Sendable {
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fixture.directory.path) }
         let code = try await TranscribeRun.run(
             fileArgument: fixture.audio.path, language: "ja-JP", timestamps: false, toStandardOutput: true,
-            engine: FakeEngine(Self.script), watchSignals: { _ in nil }, writeStandardOutput: { _ in true })
+            engine: FakeEngine(Self.script), watchSignals: { _ in nil }, writeStandardOutput: { _ in 0 })
         #expect(code == 0)
     }
 
@@ -582,7 +694,7 @@ final class SignalHook: Sendable {
             try await TranscribeRun.run(
                 fileArgument: fixture.audio.path, language: "ja-JP", timestamps: false, toStandardOutput: false,
                 engine: FakeEngine(steps), watchSignals: { _ in nil },
-                writeStandardOutput: { _ in Issue.record("partial text must not be printed"); return true })
+                writeStandardOutput: { _ in Issue.record("partial text must not be printed"); return 0 })
         }
         #expect(fixture.files == ["meeting.wav"])
     }
@@ -596,7 +708,7 @@ final class SignalHook: Sendable {
             try await TranscribeRun.run(
                 fileArgument: fixture.audio.path, language: "ja-JP", timestamps: false, toStandardOutput: false,
                 engine: engine, watchSignals: hook.install,
-                writeStandardOutput: { _ in Issue.record("partial text must not be printed"); return true })
+                writeStandardOutput: { _ in Issue.record("partial text must not be printed"); return 0 })
         }
         #expect(await eventually { engine.reachedHang.withLock { $0 } })
         hook.send(number)
@@ -629,11 +741,59 @@ final class SignalHook: Sendable {
         do {
             _ = try await TranscribeRun.run(
                 fileArgument: fixture.audio.path, language: "ja-JP", timestamps: false, toStandardOutput: true,
-                engine: FakeEngine(Self.script), watchSignals: { _ in nil }, writeStandardOutput: { _ in false })
+                engine: FakeEngine(Self.script), watchSignals: { _ in nil }, writeStandardOutput: { _ in EPIPE })
             Issue.record("expected an error")
         } catch {
-            guard case .cannotWriteTranscript = error else { Issue.record("unexpected \(error)"); return }
+            #expect(error == .cannotWriteTranscript("standard output", reason: "Broken pipe"))
         }
+    }
+
+    @Test func signalWhileTheTextIsPutTogetherSavesNothing() async throws {
+        // The engine has finished; the stop request arrives before the transcript is written.
+        let fixture = try Fixture()
+        let hook = SignalHook()
+        final class Engine: TranscriptionEngine, Sendable {
+            func transcribe(_ audio: URL, language: String, report: @escaping @Sendable (TranscriptionEvent) -> Void) async throws {
+                report(.result(result(0, 1, "全部。")))
+            }
+        }
+        let run = Task {
+            try await TranscribeRun.run(
+                fileArgument: fixture.audio.path, language: "ja-JP", timestamps: false, toStandardOutput: true,
+                engine: Engine(), watchSignals: hook.install,
+                // Reached only when no signal was seen before saving; a signal from here on must not stop the save.
+                writeStandardOutput: { _ in hook.send(SIGINT); hook.send(SIGINT); return 0 })
+        }
+        // Two signals during the save neither kill the process nor turn success into "cancelled".
+        #expect(try await run.value == 0)
+    }
+
+    @Test func cancellingTheCallerStopsTheEngine() async throws {
+        let fixture = try Fixture()
+        let engine = FakeEngine([.event(.started(duration: 3600)), .hang])
+        let run = Task {
+            try await TranscribeRun.run(
+                fileArgument: fixture.audio.path, language: "ja-JP", timestamps: false, toStandardOutput: false,
+                engine: engine, watchSignals: { _ in nil })
+        }
+        #expect(await eventually { engine.reachedHang.withLock { $0 } })
+        run.cancel()
+        await #expect(throws: MeetrecError.transcriptionFailed("cancelled")) { try await run.value }
+        #expect(engine.sawCancellation.withLock { $0 })
+        #expect(fixture.files == ["meeting.wav"])
+    }
+
+    @Test func modelDownloadAndReleaseEventsDoNotDisturbTheResult() async throws {
+        let fixture = try Fixture()
+        let steps: [FakeEngine.Step] = [
+            .event(.releasedModel(language: "fr-FR")), .event(.downloadingModel(fraction: 0)), .event(.downloadingModel(fraction: .nan)),
+            .event(.downloadingModel(fraction: 7)), .event(.started(duration: 60)), .event(.result(result(0, 60, "本文。"))),
+        ]
+        let code = try await TranscribeRun.run(
+            fileArgument: fixture.audio.path, language: "en-US", timestamps: false, toStandardOutput: false,
+            engine: FakeEngine(steps), watchSignals: { _ in nil })
+        #expect(code == 0)
+        #expect(try String(contentsOf: fixture.directory.appendingPathComponent("meeting.txt"), encoding: .utf8) == "本文。\n")
     }
 
     @Test func statusLineShowsPositionPercentAndElapsedTime() {
@@ -656,6 +816,29 @@ final class SignalHook: Sendable {
     @Test(arguments: [(26, 0), (26, 4), (27, 0), (30, 1)])
     func macOS26AndLaterAreSupported(major: Int, minor: Int) {
         #expect(TranscriptionSupport.requiredOSError(for: .init(majorVersion: major, minorVersion: minor, patchVersion: 0)) == nil)
+    }
+
+    @Test func aLanguageIsGivenUpOnlyWhenTheLimitIsReached() {
+        let release = { (reserved: [String], requested: String) in
+            ModelReservations.localeToRelease(reserved: reserved, requested: requested, limit: 5, keep: "ja-JP")
+        }
+        #expect(release([], "en-US") == nil)
+        #expect(release(["ja-JP", "en-US", "fr-FR", "de-DE"], "ko-KR") == nil)
+        #expect(release(["ja-JP", "en-US", "fr-FR", "de-DE", "ko-KR"], "en-US") == nil)
+        // Full: the default language is the last one to go.
+        #expect(release(["ja-JP", "en-US", "fr-FR", "de-DE", "ko-KR"], "zh-CN") == "en-US")
+        #expect(release(["en-US", "ja-JP", "fr-FR", "de-DE", "ko-KR", "it-IT"], "zh-CN") == "en-US")
+        #expect(ModelReservations.localeToRelease(reserved: ["ja-JP"], requested: "en-US", limit: 1, keep: "ja-JP") == "ja-JP")
+    }
+
+    @Test func timesThatAreNotNumbersNeverCrashTheFormatting() {
+        #expect(Console.elapsed(.nan) == "00:00:00")
+        #expect(Console.elapsed(.infinity) == "00:00:00")
+        #expect(Console.elapsed(-.infinity) == "00:00:00")
+        #expect(Console.elapsed(1e300).hasSuffix(":46:40"))
+        var transcript = Transcript()
+        transcript.add(result(0, 1, "a."))
+        #expect(transcript.text(timestamps: true) == "[00:00:00] a.\n")
     }
 
     @Test func transcriptionErrorsHaveMessageHintAndExitCode() {

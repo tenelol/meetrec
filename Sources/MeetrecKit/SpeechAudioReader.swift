@@ -14,7 +14,8 @@ public final class SpeechAudioReader {
 
     /// One flag per 100 ms of audio read so far: true when any sample in it was not zero.
     private var audible: [Bool] = []
-    private let framesPerWindow: Int
+    private let sampleRate: Int
+    private let length: AVAudioFramePosition
     private var framesRead = 0
 
     private let file: AVAudioFile
@@ -47,9 +48,13 @@ public final class SpeechAudioReader {
     }
 
     public init(url: URL, outputFormat: AVAudioFormat) throws(MeetrecError) {
-        precondition(outputFormat.channelCount == 1, "the engine format must be mono")
+        guard outputFormat.channelCount == 1 else {
+            throw .unreadableAudio(url.path, reason: "speech recognition asked for an unsupported audio format: \(outputFormat)")
+        }
         file = try Self.open(url)
         let source = file.processingFormat
+        // Asked once: computing it can be expensive for compressed files.
+        length = file.length
         guard
             let monoFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: source.sampleRate, channels: 1, interleaved: false),
             let converter = AVAudioConverter(from: monoFormat, to: outputFormat),
@@ -61,17 +66,20 @@ public final class SpeechAudioReader {
         self.outputFormat = outputFormat
         self.converter = converter
         self.readBuffer = readBuffer
-        duration = Double(file.length) / source.sampleRate
-        framesPerWindow = max(1, Int(source.sampleRate / 10))
+        duration = Double(length) / source.sampleRate
+        sampleRate = max(1, Int(source.sampleRate.rounded()))
     }
 
-    /// False when every sample between the two times (seconds) was zero. Only meaningful
-    /// for audio that has already been handed out.
-    public func hasSound(from start: Double, to end: Double) -> Bool {
-        let first = max(0, Int(start * 10))
-        let last = min(audible.count - 1, Int(end * 10))
-        guard first <= last else { return false }
-        return audible[first...last].contains(true)
+    /// True when the audio between the two times (seconds) has been read and every sample
+    /// of it was zero. One window of margin on each side covers the few milliseconds the
+    /// rate converter shifts the engine's clock, so real sound is never classed as silence.
+    /// A range that is not finite, or not read yet, is not silence.
+    public func isDigitalSilence(from start: Double, to end: Double) -> Bool {
+        guard start.isFinite, end.isFinite, start <= end else { return false }
+        let first = Int(max(0, start * 10)) - 1
+        let last = Int(min(end * 10, Double(audible.count))) + 1
+        guard !audible.isEmpty, first < audible.count else { return false }
+        return !audible[max(0, first)...min(last, audible.count - 1)].contains(true)
     }
 
     /// The next chunk, or nil after the last one.
@@ -91,7 +99,7 @@ public final class SpeechAudioReader {
     }
 
     private func readMono() throws(MeetrecError) -> AVAudioPCMBuffer? {
-        guard file.framePosition < file.length else { return nil }
+        guard file.framePosition < length else { return nil }
         do {
             try file.read(into: readBuffer, frameCount: Self.chunkFrames)
         } catch {
@@ -109,7 +117,8 @@ public final class SpeechAudioReader {
             var sum: Float = 0
             for channel in 0..<channelCount { sum += channels[channel][frame] }
             output[frame] = sum * scale
-            let window = (framesRead + frame) / framesPerWindow
+            // By time, not by a fixed frame count: 11,025 Hz has no whole number of frames per 100 ms.
+            let window = (framesRead + frame) * 10 / sampleRate
             if window == audible.count { audible.append(false) }
             if output[frame] != 0 { audible[window] = true }
         }
@@ -141,6 +150,8 @@ public final class SpeechAudioReader {
             if buffer.frameLength > 0 { output.append(buffer) }
             switch status {
             case .haveData:
+                // "More to come" without any frames would never end.
+                if buffer.frameLength == 0 { return output }
                 continue
             case .inputRanDry, .endOfStream:
                 return output

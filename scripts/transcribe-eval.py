@@ -26,10 +26,18 @@ def synth(voice, text, tmp):
 
 
 def read_wav(path):
+    """16-bit PCM samples of the file's data chunk. (The wave module rejects the extensible header afconvert writes.)"""
     with open(path, "rb") as f:
         data = f.read()
-    start = data.find(b"data") + 8
-    return np.frombuffer(data[start:start + (len(data) - start) // 2 * 2], dtype=np.int16).astype(np.float32) / 32768
+    assert data[:4] == b"RIFF" and data[8:12] == b"WAVE", f"not a WAV file: {path}"
+    position = 12
+    while position + 8 <= len(data):
+        size = int.from_bytes(data[position + 4:position + 8], "little")
+        if data[position:position + 4] == b"data":
+            body = data[position + 8:position + 8 + size]
+            return np.frombuffer(body[:len(body) // 2 * 2], dtype=np.int16).astype(np.float32) / 32768
+        position += 8 + size + (size & 1)
+    raise ValueError(f"no data chunk in {path}")
 
 
 def write_wav(path, samples, rate=RATE, channels=1):
@@ -168,7 +176,7 @@ def score(ref_path, hyp_path):
 def score_long(ref_path, hyp_path):
     ref = json.load(open(ref_path, encoding="utf-8"))
     lines = parse(hyp_path)
-    assert all(t is not None for t, _ in lines), "score-long needs a transcript made with --timestamps"
+    assert lines and all(t is not None for t, _ in lines), "score-long needs a non-empty transcript made with --timestamps"
     times = [t for t, _ in lines]
     language = ref["language"]
     joiner = "" if language.startswith("ja") else " "
@@ -180,7 +188,7 @@ def score_long(ref_path, hyp_path):
     # A dropped or repeated stretch shows up as a block whose own lines are far from its text.
     # Printed times are whole seconds and a sentence can merge into the previous block's
     # last line, so a block boundary costs a few percent here; the whole-file rate does not.
-    rates = [error_rate(language, block["text"], joiner.join(t for at, t in lines if block["start"] - 1 < at < block["end"] - 1))[0]
+    rates = [error_rate(language, block["text"], joiner.join(t for at, t in lines if block["start"] - 1 <= at < block["end"] - 1))[0]
              for block in ref["blocks"]]
     suspicious = [i for i, r in enumerate(rates) if r > 0.5]
     print(f"  per block: median {np.median(rates) * 100:.1f}%, max {max(rates) * 100:.1f}%, first {rates[0] * 100:.1f}%, "

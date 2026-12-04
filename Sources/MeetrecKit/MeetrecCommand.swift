@@ -47,14 +47,15 @@ public struct MeetrecCommand: AsyncParsableCommand {
     public init() {}
 
     public func validate() throws {
-        if transcribe != nil {
+        if let transcribe {
+            guard !transcribe.isEmpty else { throw ValidationError("--transcribe needs the path of an audio file.") }
             guard directory == nil else {
                 throw ValidationError("Pass either a directory to record into or --transcribe <file>, not both.")
             }
         } else if lang != nil || timestamps || stdout {
             throw ValidationError("--lang, --timestamps and --stdout only apply together with --transcribe <file>.")
         }
-        if let lang, lang.trimmingCharacters(in: .whitespaces).isEmpty {
+        if let lang, lang.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             throw ValidationError("--lang needs a language such as ja-JP or en-US.")
         }
     }
@@ -113,7 +114,7 @@ enum Console {
     }
 
     static func elapsed(_ seconds: Double) -> String {
-        let total = max(0, Int(seconds))
+        let total = seconds.isFinite ? Int(min(max(0, seconds), 1e15)) : 0
         return String(format: "%02d:%02d:%02d", total / 3600, total / 60 % 60, total % 60)
     }
 }
