@@ -237,8 +237,8 @@ import Testing
     @Test func startTimeoutAfterReopeningReportsTheCurrentProblem() async {
         var options = Self.fastOptions()
         // Long enough for the device change below to arrive first, even when the other
-        // suites keep every core busy.
-        options.startTimeout = .seconds(2)
+        // suites (the echo removal ones compute for seconds) keep every core busy.
+        options.startTimeout = .seconds(6)
         let capture = FakeCapture([.success(FakeSession()), .failure(.noInputDevice), .success(FakeSession())])
         let sink = FakeSink()
         let recorder = Recorder(options: options, captureFactory: capture.factory, makeSink: sink.factory)
@@ -441,6 +441,7 @@ import Testing
 
     @Test func memoryStaysBoundedOverALongRecording() async throws {
         let (recorder, capture, sink) = try await Self.started()
+        sink.discardSamples()
         let session = capture.opened[0]
         // 10 simulated minutes in 100 ms blocks; the ring must never grow or overflow.
         var delivered = 480

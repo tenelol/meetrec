@@ -84,6 +84,8 @@ public final class RateConverter {
             if buffer.frameLength > 0 { output.append(buffer) }
             switch status {
             case .haveData:
+                // "More to come" without having produced anything would never end.
+                if buffer.frameLength == 0 { return output }
                 continue
             case .inputRanDry, .endOfStream:
                 return output

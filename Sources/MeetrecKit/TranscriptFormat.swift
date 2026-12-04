@@ -50,7 +50,8 @@ public enum TranscriptFormat: String, Sendable, CaseIterable {
     /// `{"language", "duration", "segments": [{"start", "end", "speaker"?, "text"}]}`.
     /// Times are seconds from the start of the audio, rounded to milliseconds.
     static func json(_ lines: [Transcript.Line], options: Options) -> String {
-        let round = { (value: Double) in (max(value, 0) * 1000).rounded() / 1000 }
+        // JSON has no way to write a number that is not finite.
+        let round = { (value: Double) in value.isFinite ? (min(max(value, 0), 1e12) * 1000).rounded() / 1000 : 0 }
         let document = Document(
             language: options.language,
             duration: round(options.duration),

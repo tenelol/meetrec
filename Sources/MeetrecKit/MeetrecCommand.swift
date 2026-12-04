@@ -83,15 +83,33 @@ public struct MeetrecCommand: AsyncParsableCommand {
     public func run() async throws {
         let code: Int32
         do {
+            // Between the end of the recording and the start of its transcription nobody
+            // else watches for signals. This watcher covers that moment, so that Ctrl+C
+            // there is answered like a cancelled transcription instead of killing meetrec.
+            let handingOver = Mutex<String?>(nil)
+            let bridge = autoTranscribe ? SignalWatcher { number in
+                guard let saved = handingOver.withLock({ $0 }) else { return }
+                Console.line("Cancelled. No transcript was saved.")
+                Console.line(Self.transcribeLaterHint(saved))
+                _exit(128 + number)
+            } : nil
+            defer { withExtendedLifetime(bridge) {} }
             let transcription = { (file: String) async throws(MeetrecError) -> Int32 in
                 try await TranscribeRun.run(
                     fileArgument: file, language: lang ?? Self.defaultLanguage, timestamps: timestamps, toStandardOutput: stdout,
-                    speakers: speakers, format: format ?? .txt)
+                    speakers: speakers, format: format ?? .txt,
+                    watchSignals: { handler in
+                        let watcher = SignalWatcher(handler: handler)
+                        handingOver.withLock { $0 = nil }
+                        return watcher
+                    })
             }
             if let transcribe {
                 code = try await transcription(transcribe)
             } else {
-                let recording = try await RecordingRun.run(directoryArgument: directory)
+                let recording = try await RecordingRun.run(directoryArgument: directory, finished: { saved in
+                    if autoTranscribe { handingOver.withLock { $0 = saved } }
+                })
                 code = try await Self.afterRecording(recording, autoTranscribe: autoTranscribe, transcribe: transcription)
             }
         } catch {
@@ -117,9 +135,13 @@ extension MeetrecCommand {
             Console.error(error)
             code = error.exitCode
         }
-        if code != 0 { Console.line("The recording itself is saved. To transcribe it later: meetrec --transcribe \(Self.shellQuoted(saved))") }
+        if code != 0 { Console.line(transcribeLaterHint(saved)) }
         // A problem with the recording is the more important one to report.
         return recording.code != 0 ? recording.code : code
+    }
+
+    static func transcribeLaterHint(_ saved: String) -> String {
+        "The recording itself is saved. To transcribe it later: meetrec --transcribe \(shellQuoted(saved))"
     }
 
     static func shellQuoted(_ path: String) -> String {
@@ -184,7 +206,8 @@ enum RecordingRun {
         var saved: String?
     }
 
-    static func run(directoryArgument: String?) async throws(MeetrecError) -> Outcome {
+    /// `finished` is told the path of a saved recording while signals are still watched here.
+    static func run(directoryArgument: String?, finished: (String) -> Void = { _ in }) async throws(MeetrecError) -> Outcome {
         signal(SIGPIPE, SIG_IGN)
         let directory = try OutputLocation.prepareDirectory(directoryArgument)
         try await Permissions.ensureMicrophoneAccess(onPrompt: {
@@ -269,7 +292,9 @@ enum RecordingRun {
 
         switch await recorder.stop() {
         case .success(let summary):
-            return Outcome(code: report(summary, url: url), saved: url.path)
+            let code = report(summary, url: url)
+            finished(url.path)
+            return Outcome(code: code, saved: url.path)
         case .failure(let error):
             Console.error(error)
             // The writer failed, but the fragments written before the failure may still play.

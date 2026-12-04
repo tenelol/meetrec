@@ -86,6 +86,9 @@ public final class AssetWriterSink: AudioSink, @unchecked Sendable {
         writer.startSession(atSourceTime: .zero)
     }
 
+    /// Set when an append reached only some of the tracks.
+    private var broken: MeetrecError?
+
     /// Seconds of audio appended so far.
     public var duration: Double { Double(framesWritten) / AudioFormats.outputSampleRate }
 
@@ -96,10 +99,11 @@ public final class AssetWriterSink: AudioSink, @unchecked Sendable {
         try throwIfFailed()
         let source = buffer.floatChannelData![0]
         // Every track gets the same frames at the same timestamp: that is what keeps the
-        // sources in step with each other and with the mix.
-        for (track, input) in zip(RecordingTrack.allCases, inputs) {
-            let trackFormat = trackFormats[track.rawValue]
-            guard let part = AVAudioPCMBuffer(pcmFormat: trackFormat, frameCapacity: AVAudioFrameCount(frames)) else {
+        // sources in step with each other and with the mix. All three are prepared first,
+        // so that a failure cannot leave one track ahead of the others.
+        var sampleBuffers: [CMSampleBuffer] = []
+        for track in RecordingTrack.allCases {
+            guard let part = AVAudioPCMBuffer(pcmFormat: trackFormats[track.rawValue], frameCapacity: AVAudioFrameCount(frames)) else {
                 throw .writerFailed("cannot allocate track buffer")
             }
             part.frameLength = AVAudioFrameCount(frames)
@@ -115,18 +119,24 @@ public final class AssetWriterSink: AudioSink, @unchecked Sendable {
             case .system:
                 for frame in 0..<frames { destination[frame] = source[CaptureFrame.channels * frame + CaptureFrame.system] }
             }
-            // In real-time mode an input may briefly refuse data while the encoder catches
-            // up. The capture ring buffer absorbs this wait, so blocking here is safe.
-            var waited = 0
-            while !input.isReadyForMoreMediaData {
-                try throwIfFailed()
-                guard waited < 2000 else { throw .writerFailed("encoder stopped accepting audio") }
-                usleep(1000)
-                waited += 1
-            }
-            let sampleBuffer = try makeSampleBuffer(part)
+            sampleBuffers.append(try makeSampleBuffer(part))
+        }
+        // In real-time mode an input may briefly refuse data while the encoder catches
+        // up. The capture ring buffer absorbs this wait, so blocking here is safe.
+        var waited = 0
+        while !inputs.allSatisfy(\.isReadyForMoreMediaData) {
+            try throwIfFailed()
+            guard waited < 2000 else { throw .writerFailed("encoder stopped accepting audio") }
+            usleep(1000)
+            waited += 1
+        }
+        for (index, (input, sampleBuffer)) in zip(inputs, sampleBuffers).enumerated() {
             guard input.append(sampleBuffer) else {
-                throw .writerFailed(writer.error?.localizedDescription ?? "append failed")
+                let error = MeetrecError.writerFailed(writer.error?.localizedDescription ?? "append failed")
+                // The tracks before this one already hold these frames. Nothing more may
+                // be appended, or the same time would be written twice.
+                if index > 0 { broken = error }
+                throw error
             }
         }
         framesWritten += Int64(frames)
@@ -147,6 +157,7 @@ public final class AssetWriterSink: AudioSink, @unchecked Sendable {
     }
 
     private func throwIfFailed() throws(MeetrecError) {
+        if let broken { throw broken }
         if writer.status == .failed {
             throw .writerFailed(writer.error?.localizedDescription ?? "writer failed")
         }

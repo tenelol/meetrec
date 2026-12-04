@@ -255,6 +255,14 @@ def meeting(corpus_file, out_dir):
         "speakers-distorted": dict(overlap=0.0, bleed=-6, mic_level=0, distort=True),
         "speakers-noisy": dict(overlap=1.5, bleed=-12, mic_level=0, noise=-45),
         "speakers-moving": dict(overlap=0.0, bleed=-12, mic_level=0, moving=True),
+        # The hardest for keeping the local voice: echo as loud as the voice, while both talk.
+        "speakers-loud-overlap": dict(overlap=1.5, bleed=-3, mic_level=0),
+        "speakers-equal-overlap": dict(overlap=1.5, bleed=0, mic_level=0),
+        "speakers-quietmic": dict(overlap=0.0, bleed=-12, mic_level=-20),
+        # The other side sits in noise (so the system audio is never silent).
+        "speakers-remotenoise": dict(overlap=1.5, bleed=-12, mic_level=0, remote_noise=-40),
+        # A loudspeaker that plays late (Bluetooth, AirPlay): 300 ms.
+        "speakers-delayed": dict(overlap=0.0, bleed=-12, mic_level=0, delay=0.3),
     }
     for name, v in variants.items():
         position, starts = int(RATE * 0.5), []
@@ -268,11 +276,14 @@ def meeting(corpus_file, out_dir):
         for (who, _, _), clip, start in zip(turns, clips, starts):
             (me if who == "me" else remote)[start:start + len(clip)] += clip
         me = me * db(v["mic_level"])
+        if v.get("remote_noise") is not None:
+            noise = noise_like("pink", length, rng)
+            remote = (remote + noise / np.sqrt(np.mean(noise ** 2)) * db(v["remote_noise"])).astype(np.float32)
         # A real microphone is never digitally silent.
         mic = me + rng.standard_normal(length).astype(np.float32) * db(-70)
         if v["bleed"] is not None:
             played = np.tanh(remote * 3) / 3 if v.get("distort") else remote
-            echo = room(played, rng, level=v["bleed"])
+            echo = room(played, rng, delay=v.get("delay", 0.012), level=v["bleed"])
             if v.get("moving"):
                 third = length // 3
                 other = room(played, rng, delay=0.02, rt60=0.5, level=v["bleed"] + 6)
@@ -313,20 +324,34 @@ def meeting_long(out_dir, variant, minutes):
 
 def score_speakers(turns, transcript):
     """(CER of everything in time order, CER of me, CER of remote, lines on the wrong side, time order ok)
-    for a transcript made with --speakers --timestamps."""
-    import re
+    for a transcript made with --speakers --timestamps.
+
+    A line is on the wrong side when it resembles what the other side said around that time
+    (at least 60% of its characters, in order) and resembles it more than what its own side
+    said then. Lines both sides said at that time (greetings) cannot be told apart and are
+    not counted; they still show up as insertions in the per-side CER."""
+    import difflib, re
     turns = sorted(turns, key=lambda t: t["start"])
     text = lambda who: "".join(t["text"] for t in turns if who in (None, t["who"]))
     lines = [re.match(r"\[(\d+):(\d+):(\d+)\] (Me|Remote): (.*)", line) for line in transcript.splitlines()]
     assert all(lines), transcript[:300]
     said = lambda label: "".join(m[5] for m in lines if label in (None, m[4]))
     clean = lambda t: "".join(te.normalize_ja(t))
-    reference = {"Me": clean(text("me")), "Remote": clean(text("remote"))}
-    # On the wrong side: the other side's reference contains the line and its own does not.
-    wrong = [m[0] for m in lines if len(clean(m[5])) >= 4 and clean(m[5]) in reference["Remote" if m[4] == "Me" else "Me"]
-             and clean(m[5]) not in reference[m[4]]]
-    rate = lambda ref, hyp: te.error_rate("ja", ref, hyp)[0] * 100
     times = [int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3]) for m in lines]
+
+    def resemblance(line, who, at):
+        near = clean("".join(t["text"] for t in turns if t["who"] == who and t["end"] > at - 5 and t["start"] < at + 15))
+        if not near:
+            return 0
+        return sum(b.size for b in difflib.SequenceMatcher(None, line, near, autojunk=False).get_matching_blocks()) / len(line)
+
+    wrong = []
+    for m, at in zip(lines, times):
+        line = clean(m[5])
+        own, other = ("me", "remote") if m[4] == "Me" else ("remote", "me")
+        if len(line) >= 3 and resemblance(line, other, at) >= 0.6 and resemblance(line, other, at) > resemblance(line, own, at):
+            wrong.append(m[0])
+    rate = lambda ref, hyp: te.error_rate("ja", ref, hyp)[0] * 100
     return rate(text(None), said(None)), rate(text("me"), said("Me")), rate(text("remote"), said("Remote")), wrong, times == sorted(times)
 
 

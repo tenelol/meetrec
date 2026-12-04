@@ -67,6 +67,22 @@ enum TranscribeRun {
         }
     ) async throws(MeetrecError) -> Int32 {
         signal(SIGPIPE, SIG_IGN)
+        // Watched from the first moment: after --auto-transcribe's recording, there must be
+        // no gap in which a signal would end the process without a word.
+        let signals = Mutex(Signals())
+        let workBox = Mutex<Task<Void, any Error>?>(nil)
+        let watcher = watchSignals { number in
+            let (count, phase) = signals.withLock { $0.received.append(number); return ($0.received.count, $0.phase) }
+            switch reaction(toSignal: count, during: phase) {
+            case .cancelRecognition: workBox.withLock { $0?.cancel() }
+            // _exit: no atexit handlers; there is nothing to flush or finalize.
+            case .exitNow: _exit(128 + number)
+            case .ignore: break
+            }
+        }
+        let firstSignal = { signals.withLock { $0.received.first } }
+        defer { withExtendedLifetime(watcher) {} }
+
         let audio = try TranscriptOutput.resolveInput(fileArgument, currentDirectory: currentDirectory)
         // Reject a file that is not audio before a model download or a long run starts.
         try SpeechAudioReader.checkReadable(URL(fileURLWithPath: audio))
@@ -98,18 +114,13 @@ enum TranscribeRun {
             }
         }
 
-        let signals = Mutex(Signals())
-        let watcher = watchSignals { number in
-            let (count, phase) = signals.withLock { $0.received.append(number); return ($0.received.count, $0.phase) }
-            switch reaction(toSignal: count, during: phase) {
-            case .cancelRecognition: work.cancel()
-            // _exit: no atexit handlers; there is nothing to flush or finalize.
-            case .exitNow: _exit(128 + number)
-            case .ignore: break
-            }
+        workBox.withLock { $0 = work }
+        // A signal that came in while the file was being checked.
+        if let number = firstSignal() {
+            work.cancel()
+            _ = await work.result
+            return cancelled(number)
         }
-        let firstSignal = { signals.withLock { $0.received.first } }
-        defer { withExtendedLifetime(watcher) {} }
 
         Console.line("Transcribing: \(audio)")
         let started = ContinuousClock.now

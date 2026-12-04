@@ -18,7 +18,7 @@ public struct RecordingSources: @unchecked Sendable {
         var found: [RecordingTrack: AVAssetTrack] = [:]
         for track in tracks {
             guard let items = try? await track.load(.metadata) else { continue }
-            for item in items {
+            for item in items where item.commonKey == .commonKeyTitle || item.identifier == .quickTimeUserDataTrackName || item.identifier?.rawValue.hasSuffix("/titl") == true {
                 guard let title = try? await item.load(.stringValue) else { continue }
                 for kind in [RecordingTrack.microphone, .system] where kind.title == title && found[kind] == nil {
                     found[kind] = track
@@ -90,10 +90,20 @@ final class TrackAudioSource: MonoAudioSource {
         }
     }
 
+    deinit {
+        if reader.status == .reading { reader.cancelReading() }
+    }
+
     func read() throws(MeetrecError) -> AVAudioPCMBuffer? {
         while !finished {
-            if !outputEnded { outputEnded = try !pull(output, into: &samples) }
-            if let reference, !referenceEnded { referenceEnded = try !pull(reference, into: &referenceSamples) }
+            // Only the track that is behind is read on, so that neither queue grows when
+            // the decoder hands out the two tracks in pieces of different sizes.
+            if !outputEnded && (reference == nil || referenceEnded || samples.count <= referenceSamples.count) {
+                outputEnded = try !pull(output, into: &samples)
+            }
+            if let reference, !referenceEnded && (outputEnded || referenceSamples.count <= samples.count) {
+                referenceEnded = try !pull(reference, into: &referenceSamples)
+            }
             var chunk: [Float]
             if let remover {
                 // The two tracks are equally long up to the encoder's padding; whichever

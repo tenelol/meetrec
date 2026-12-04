@@ -97,8 +97,15 @@ func frames(of buffer: AVAudioPCMBuffer) -> [Float] {
 
 /// The stereo mix of a capture buffer.
 func samples(of buffer: AVAudioPCMBuffer) -> [Float] {
-    let all = frames(of: buffer)
-    return stride(from: 0, to: all.count, by: CaptureFrame.channels).flatMap { [all[$0 + CaptureFrame.mixLeft], all[$0 + CaptureFrame.mixRight]] }
+    let count = Int(buffer.frameLength)
+    let data = UnsafeBufferPointer(start: buffer.floatChannelData![0], count: count * CaptureFrame.channels)
+    var mix = [Float]()
+    mix.reserveCapacity(count * 2)
+    for frame in 0..<count {
+        mix.append(data[frame * CaptureFrame.channels + CaptureFrame.mixLeft])
+        mix.append(data[frame * CaptureFrame.channels + CaptureFrame.mixRight])
+    }
+    return mix
 }
 
 /// Dominant frequency of a mono signal by counting zero crossings.
@@ -138,6 +145,9 @@ final class FakeSink: AudioSink, @unchecked Sendable {
     private var _finishCount = 0
     private var _cancelCount = 0
     private var _samples: [Float] = []
+    private var _keepSamples = true
+    /// A long recording only needs the frames counted, not kept.
+    func discardSamples() { lock.withLock { _keepSamples = false } }
     private var _failAppend: MeetrecError?
     private var _failFinish: MeetrecError?
     private var _created = 0
@@ -170,7 +180,7 @@ final class FakeSink: AudioSink, @unchecked Sendable {
         let new = samples(of: buffer)
         lock.withLock {
             _frames += Int(buffer.frameLength)
-            _samples += new
+            if _keepSamples { _samples += new }
         }
     }
 

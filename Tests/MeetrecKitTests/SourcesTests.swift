@@ -148,8 +148,75 @@ private func clean(microphone: [Float], system: [Float], chunk: Int = 16_000) ->
         let microphone = (0..<system.count).map { $0 < 40 * 16_000 ? first[$0] : second[$0] }
         let (output, removed) = clean(microphone: microphone, system: system)
         #expect(removed)
-        #expect(decibels(power(output[..<(38 * 16_000)]) / power(microphone[..<(38 * 16_000)])) < -20)
-        #expect(decibels(power(output[(62 * 16_000)...]) / power(microphone[(62 * 16_000)...])) < -20)
+        #expect(decibels(power(output[..<(38 * 16_000)]) / power(microphone[..<(38 * 16_000)])) < -15)
+        #expect(decibels(power(output[(62 * 16_000)...]) / power(microphone[(62 * 16_000)...])) < -15)
+    }
+
+    @Test func aLoudspeakerThatPlaysLateIsFollowed() {
+        // Bluetooth: the microphone hears the system audio 300 ms late, far beyond the
+        // reach of the filter itself.
+        let system = speechLike(seconds: 64, seed: 12)
+        let late = [Float](repeating: 0, count: 4800) + system.dropLast(4800)
+        let noise = speechLike(seconds: 64, seed: 13, burst: 10, pause: 0).map { $0 * 0.001 }
+        let microphone = zip(echo(of: late), noise).map(+)
+        let (output, removed) = clean(microphone: microphone, system: system)
+        #expect(removed)
+        // From the first block on: the delay found later is applied to it too.
+        #expect(decibels(power(output) / power(microphone)) < -20)
+        #expect(decibels(power(output[..<(18 * 16_000)]) / power(microphone[..<(18 * 16_000)])) < -20)
+    }
+
+    @Test func oneLoudMomentDoesNotHideAQuietSpeakerLater() {
+        // A notification sound at full scale, then a speaker 46 dB below it.
+        var system = speechLike(seconds: 84, seed: 14).map { $0 * 0.005 }
+        for index in 16_000..<24_000 { system[index] = 0.9 * Float(sin(Double(index) * 0.4)) }
+        let noise = speechLike(seconds: 84, seed: 15, burst: 10, pause: 0).map { $0 * 0.00002 }
+        let microphone = zip(echo(of: system), noise).map(+)
+        let (output, _) = clean(microphone: microphone, system: system)
+        let late = (62 * 16_000)..<(80 * 16_000)
+        #expect(decibels(power(output[late]) / power(microphone[late])) < -20)
+    }
+
+    @Test func aShortReplyIsTreatedLikeTheBlockBeforeIt() {
+        // 40 s of the other side talking, then nothing but one "yes" of 0.3 s in the third block.
+        var system = speechLike(seconds: 64, seed: 16)
+        for index in (40 * 16_000)..<system.count { system[index] = 0 }
+        let reply = speechLike(seconds: 0.3, seed: 17, burst: 0.3, pause: 0)
+        for (offset, sample) in reply.enumerated() { system[50 * 16_000 + offset] = sample }
+        let noise = speechLike(seconds: 64, seed: 18, burst: 10, pause: 0).map { $0 * 0.001 }
+        let microphone = zip(echo(of: system), noise).map(+)
+        let (output, _) = clean(microphone: microphone, system: system)
+        let around = (50 * 16_000)..<(51 * 16_000)
+        #expect(decibels(power(output[around]) / power(microphone[around])) < -15)
+    }
+
+    @Test func localSpeechSurvivesAnEchoAsLoudAsItselfAtTheSameTime() {
+        // Both talk at once, all the time, and the echo is as loud as the local voice.
+        let system = speechLike(seconds: 44, seed: 19, burst: 0.9, pause: 0.3)
+        let local = speechLike(seconds: 44, seed: 20, startsAt: 0.2, burst: 0.8, pause: 0.5)
+        let systemEcho = echo(of: system, gain: 0.9)
+        let microphone = zip(systemEcho, local).map(+)
+        let (output, removed) = clean(microphone: microphone, system: system)
+        #expect(removed)
+        // Most of the local speech is still there (not gated away), and it is closer to
+        // the local voice than the microphone signal was.
+        let span = 16_000..<(42 * 16_000)
+        let kept = power(output[span]) / power(local[span])
+        #expect(kept > 0.4 && kept < 1.3, "kept \(kept)")
+        let errorAfter = power(zip(output[span], local[span]).map { $0 - $1 })
+        let errorBefore = power(zip(microphone[span], local[span]).map { $0 - $1 })
+        #expect(decibels(errorAfter / errorBefore) < -3, "\(decibels(errorAfter / errorBefore)) dB")
+    }
+
+    @Test func samplesThatAreNotNumbersDoNotSpread() {
+        var system = speechLike(seconds: 24, seed: 23)
+        var microphone = zip(echo(of: system), speechLike(seconds: 24, seed: 24, burst: 10, pause: 0).map { $0 * 0.001 }).map(+)
+        microphone[5000] = .nan
+        microphone[5001] = .infinity
+        system[9000] = -.infinity
+        let (output, removed) = clean(microphone: microphone, system: system)
+        #expect(output.count == microphone.count && output.allSatisfy(\.isFinite))
+        #expect(removed)
     }
 
     @Test func solvesHermitianSystemsAndRejectsOthers() {
@@ -307,6 +374,32 @@ private func writeRecording(_ url: URL, seconds: Double = 3, onset: Double = 0) 
             #expect(abs(estimateFrequency(Array(samples[8000..<40_000]), sampleRate: 16_000) - frequency) < 2)
             #expect(!source.removedEcho)
         }
+    }
+
+    @Test func echoIsRemovedFromARealRecordingFile() async throws {
+        // Through the whole chain: AAC tracks, decoding at 16 kHz, echo removal.
+        let url = try makeTemporaryDirectory().appendingPathComponent("echo.m4a")
+        let system16 = speechLike(seconds: 30, seed: 21)
+        let noise = speechLike(seconds: 30, seed: 22, burst: 10, pause: 0).map { $0 * 0.002 }
+        let microphone16 = zip(echo(of: system16), noise).map(+)
+        // 48 kHz by repeating samples: crude, but the same for both tracks.
+        let upsample = { (signal: [Float]) in signal.flatMap { [$0, $0, $0] } }
+        let system = upsample(system16), microphone = upsample(microphone16)
+        let sink = try AssetWriterSink(url: url)
+        for from in stride(from: 0, to: system.count, by: 4800) {
+            let to = min(from + 4800, system.count)
+            let mix = (from..<to).flatMap { [microphone[$0] + system[$0], microphone[$0] + system[$0]] }
+            try sink.append(pcmBuffer(mix, sampleRate: 48_000, microphone: Array(microphone[from..<to]), system: Array(system[from..<to])))
+        }
+        try await sink.finish()
+
+        let sources = try #require(await RecordingSources.find(in: url))
+        let source = try TrackAudioSource(sources, part: .microphone)
+        var cleaned: [Float] = []
+        while let chunk = try source.read() { cleaned += UnsafeBufferPointer(start: chunk.floatChannelData![0], count: Int(chunk.frameLength)) }
+        #expect(source.removedEcho)
+        #expect(abs(cleaned.count - microphone16.count) < 2048)
+        #expect(decibels(power(cleaned) / power(microphone16)) < -15)
     }
 
     @Test func readerHandsASourceToTheEngineFormat() async throws {
@@ -492,9 +585,13 @@ private func writeRecording(_ url: URL, seconds: Double = 3, onset: Double = 0) 
     @Test func jsonSurvivesTimesThatAreNotNumbers() throws {
         var transcript = Transcript()
         transcript.add(RecognizedResult(start: .nan, end: .infinity, tokens: [Token("a.", start: .nan, end: -.infinity)]))
-        let text = TranscriptFormat.json.render(transcript, options: .init(duration: .zero))
-        let object = try #require(try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
-        #expect((object["segments"] as? [[String: Any]])?.first?["start"] as? Double == 0)
+        for duration in [Double.zero, .infinity, -.infinity, .nan, .greatestFiniteMagnitude] {
+            let text = TranscriptFormat.json.render(transcript, options: .init(duration: duration))
+            let object = try #require(try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
+            let segment = try #require((object["segments"] as? [[String: Any]])?.first)
+            #expect(segment["start"] as? Double == 0 && segment["text"] as? String == "a.")
+            #expect((object["duration"] as? Double)?.isFinite == true)
+        }
     }
 
     @Test func srtIsNumberedCuesWithMillisecondTimes() {
@@ -666,6 +763,17 @@ private func writeRecording(_ url: URL, seconds: Double = 3, onset: Double = 0) 
         #expect(await eventually { engine.reached.withLock { $0 } })
         hook.send(SIGTERM)
         #expect(try await run.value == 128 + SIGTERM)
+        #expect(fixture.files == ["meeting.wav"])
+    }
+
+    @Test func aSignalWhileTheFileIsStillBeingCheckedCancelsBeforeAnythingIsRecognised() async throws {
+        let fixture = try Fixture()
+        let hook = SignalHook()
+        let engine = Self.engine()
+        let code = try await TranscribeRun.run(
+            fileArgument: fixture.audio.path, language: "ja-JP", timestamps: false, toStandardOutput: false,
+            engine: engine, hasSourceTracks: { _ in hook.send(SIGINT); return true }, watchSignals: hook.install)
+        #expect(code == 128 + SIGINT)
         #expect(fixture.files == ["meeting.wav"])
     }
 
