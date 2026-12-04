@@ -1,0 +1,8 @@
+Samantha|Hi Tom, is the report I asked for yesterday ready?
+Reed (英語（アメリカ）)|Yes, I finished it this morning and sent it by email.
+Samantha|Thank you. I have a few questions about the content.
+Reed (英語（アメリカ）)|Sure. Which part are you asking about?
+Flo (英語（アメリカ）)|Sorry to interrupt. The numbers in the chart on page three look outdated.
+Reed (英語（アメリカ）)|You are right. I will replace them with the latest data right away.
+Samantha|Please share it again once the fix is done.
+Flo (英語（アメリカ）)|I will check it as well. Thanks.

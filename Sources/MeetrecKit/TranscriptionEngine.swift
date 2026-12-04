@@ -67,7 +67,11 @@ struct SpeechAnalyzerEngine: TranscriptionEngine {
         let analyzer = SpeechAnalyzer(modules: [transcriber])
         let collector = Task {
             for try await result in transcriber.results {
-                report(.result(Self.recognized(result)))
+                let recognized = Self.recognized(result)
+                // The engine makes up a word ("あ", "はい") for a stretch of pure digital
+                // silence. Nothing was said there, so such a result is not reported.
+                guard input.hasSound(from: recognized.start, to: recognized.end) else { continue }
+                report(.result(recognized))
             }
         }
         do {
@@ -144,6 +148,7 @@ private final class AudioInput: Sendable {
     }
 
     var failure: MeetrecError? { state.withLock { $0.failure } }
+    func hasSound(from start: Double, to end: Double) -> Bool { state.withLock { $0.reader.hasSound(from: start, to: end) } }
 
     func next() throws -> AnalyzerInput? {
         try Task.checkCancellation()

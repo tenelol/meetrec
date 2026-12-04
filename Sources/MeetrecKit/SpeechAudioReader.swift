@@ -12,6 +12,11 @@ public final class SpeechAudioReader {
     /// Seconds of audio handed out so far.
     public private(set) var position: Double = 0
 
+    /// One flag per 100 ms of audio read so far: true when any sample in it was not zero.
+    private var audible: [Bool] = []
+    private let framesPerWindow: Int
+    private var framesRead = 0
+
     private let file: AVAudioFile
     private let monoFormat: AVAudioFormat
     private let outputFormat: AVAudioFormat
@@ -57,6 +62,16 @@ public final class SpeechAudioReader {
         self.converter = converter
         self.readBuffer = readBuffer
         duration = Double(file.length) / source.sampleRate
+        framesPerWindow = max(1, Int(source.sampleRate / 10))
+    }
+
+    /// False when every sample between the two times (seconds) was zero. Only meaningful
+    /// for audio that has already been handed out.
+    public func hasSound(from start: Double, to end: Double) -> Bool {
+        let first = max(0, Int(start * 10))
+        let last = min(audible.count - 1, Int(end * 10))
+        guard first <= last else { return false }
+        return audible[first...last].contains(true)
     }
 
     /// The next chunk, or nil after the last one.
@@ -94,7 +109,11 @@ public final class SpeechAudioReader {
             var sum: Float = 0
             for channel in 0..<channelCount { sum += channels[channel][frame] }
             output[frame] = sum * scale
+            let window = (framesRead + frame) / framesPerWindow
+            if window == audible.count { audible.append(false) }
+            if output[frame] != 0 { audible[window] = true }
         }
+        framesRead += frames
         mono.frameLength = readBuffer.frameLength
         return mono
     }

@@ -28,13 +28,13 @@ enum TranscribeRun {
         signal(SIGPIPE, SIG_IGN)
         let audio = try TranscriptOutput.resolveInput(fileArgument, currentDirectory: currentDirectory)
         // Reject a file that is not audio before a model download or a long run starts.
-        try SpeechAudioReader.checkReadable(audio)
-        if !toStandardOutput { try TranscriptOutput.checkWritableDirectory(for: audio) }
+        try SpeechAudioReader.checkReadable(URL(fileURLWithPath: audio))
+        if !toStandardOutput { try TranscriptOutput.checkWritableDirectory(forAudio: audio) }
         let engine: any TranscriptionEngine = if let engine { engine } else { try TranscriptionSupport.defaultEngine() }
 
         let progress = ProgressBox()
         let work = Task {
-            try await engine.transcribe(audio, language: language) { event in
+            try await engine.transcribe(URL(fileURLWithPath: audio), language: language) { event in
                 progress.withLock { state in
                     switch event {
                     case .downloadingModel(let fraction): state.download = fraction
@@ -54,7 +54,7 @@ enum TranscribeRun {
         }
         defer { withExtendedLifetime(watcher) {} }
 
-        Console.line("Transcribing: \(audio.path)")
+        Console.line("Transcribing: \(audio)")
         let started = ContinuousClock.now
         let elapsed: @Sendable () -> String = { Console.elapsed(Double((ContinuousClock.now - started).components.seconds)) }
         let display = Task {
@@ -103,7 +103,7 @@ enum TranscribeRun {
         if toStandardOutput {
             guard writeStandardOutput(text) else { throw .cannotWriteTranscript("standard output", reason: String(cString: strerror(errno))) }
         } else {
-            Console.line("Saved: \(try TranscriptOutput.write(text, forAudio: audio).path)")
+            Console.line("Saved: \(try TranscriptOutput.write(text, forAudio: audio))")
         }
         return 0
     }

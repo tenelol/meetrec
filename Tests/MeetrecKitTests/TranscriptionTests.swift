@@ -155,97 +155,110 @@ private func result(_ start: Double, _ end: Double, _ text: String, final: Bool 
 
 @Suite struct TranscriptOutputTests {
     @Test func resolvesRelativeAbsoluteAndTildePaths() throws {
-        let directory = try makeTemporaryDirectory().resolvingSymlinksInPath()
-        let nested = directory.appendingPathComponent("会議 録音/2026年")
-        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
-        let file = nested.appendingPathComponent("定例 ミーティング.m4a")
-        try Data("x".utf8).write(to: file)
+        let directory = try makeTemporaryDirectory().resolvingSymlinksInPath().path
+        let nested = directory + "/会議 録音/2026年"
+        try FileManager.default.createDirectory(atPath: nested, withIntermediateDirectories: true)
+        let file = nested + "/定例 ミーティング.m4a"
+        try Data("x".utf8).write(to: URL(fileURLWithPath: file))
 
-        #expect(try TranscriptOutput.resolveInput(file.path).path == file.path)
-        #expect(try TranscriptOutput.resolveInput("会議 録音/2026年/定例 ミーティング.m4a", currentDirectory: directory.path).path == file.path)
-        #expect(try TranscriptOutput.resolveInput("./会議 録音/../会議 録音/2026年/定例 ミーティング.m4a", currentDirectory: directory.path).path == file.path)
+        #expect(try TranscriptOutput.resolveInput(file) == file)
+        #expect(try TranscriptOutput.resolveInput("会議 録音/2026年/定例 ミーティング.m4a", currentDirectory: directory) == file)
+        #expect(try TranscriptOutput.resolveInput("./会議 録音/../会議 録音/2026年/定例 ミーティング.m4a", currentDirectory: directory) == file)
         #expect(throws: MeetrecError.inputNotFound(NSHomeDirectory() + "/no-such-meetrec-file.m4a")) {
             try TranscriptOutput.resolveInput("~/no-such-meetrec-file.m4a")
         }
     }
 
     @Test func missingFileDirectoryAndUnreadableFileAreDistinctErrors() throws {
-        let directory = try makeTemporaryDirectory().resolvingSymlinksInPath()
-        #expect(throws: MeetrecError.inputNotFound(directory.path + "/nope.m4a")) {
-            try TranscriptOutput.resolveInput("nope.m4a", currentDirectory: directory.path)
+        let directory = try makeTemporaryDirectory().resolvingSymlinksInPath().path
+        #expect(throws: MeetrecError.inputNotFound(directory + "/nope.m4a")) {
+            try TranscriptOutput.resolveInput("nope.m4a", currentDirectory: directory)
         }
-        #expect(throws: MeetrecError.inputNotAFile(directory.path)) { try TranscriptOutput.resolveInput(directory.path) }
-        let locked = directory.appendingPathComponent("locked.m4a")
-        try Data("x".utf8).write(to: locked)
-        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: locked.path)
-        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: locked.path) }
-        #expect(throws: MeetrecError.inputNotReadable(locked.path)) { try TranscriptOutput.resolveInput(locked.path) }
+        #expect(throws: MeetrecError.inputNotAFile(directory)) { try TranscriptOutput.resolveInput(directory) }
+        let locked = directory + "/locked.m4a"
+        try Data("x".utf8).write(to: URL(fileURLWithPath: locked))
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: locked)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: locked) }
+        #expect(throws: MeetrecError.inputNotReadable(locked)) { try TranscriptOutput.resolveInput(locked) }
     }
 
     @Test func transcriptGoesNextToTheAudioWithTheSameName() {
-        let audio = URL(fileURLWithPath: "/tmp/会議 録音/2026-12-04_13-29-28.m4a")
-        #expect(TranscriptOutput.candidate(for: audio, index: 1).path == "/tmp/会議 録音/2026-12-04_13-29-28.txt")
-        #expect(TranscriptOutput.candidate(for: audio, index: 2).path == "/tmp/会議 録音/2026-12-04_13-29-28-2.txt")
-        #expect(TranscriptOutput.candidate(for: URL(fileURLWithPath: "/tmp/a.b.wav"), index: 1).path == "/tmp/a.b.txt")
-        #expect(TranscriptOutput.candidate(for: URL(fileURLWithPath: "/tmp/noext"), index: 3).path == "/tmp/noext-3.txt")
+        let audio = "/tmp/会議 録音/2026-12-04_13-29-28.m4a"
+        #expect(TranscriptOutput.candidate(forAudio: audio, index: 1) == "/tmp/会議 録音/2026-12-04_13-29-28.txt")
+        #expect(TranscriptOutput.candidate(forAudio: audio, index: 2) == "/tmp/会議 録音/2026-12-04_13-29-28-2.txt")
+        #expect(TranscriptOutput.candidate(forAudio: "/tmp/a.b.wav", index: 1) == "/tmp/a.b.txt")
+        #expect(TranscriptOutput.candidate(forAudio: "/tmp/noext", index: 3) == "/tmp/noext-3.txt")
+    }
+
+    @Test func transcriptNameKeepsTheExactCharactersOfTheAudioName() throws {
+        // File URLs turn "グ" into "ク" + a combining mark; the transcript must not be renamed that way.
+        let directory = try makeTemporaryDirectory().resolvingSymlinksInPath().path
+        let audio = try TranscriptOutput.resolveInput("ミーティング ガイド.wav".precomposedStringWithCanonicalMapping, currentDirectory: {
+            try Data("x".utf8).write(to: URL(fileURLWithPath: directory + "/ミーティング ガイド.wav"))
+            return directory
+        }())
+        let saved = try TranscriptOutput.write("text", forAudio: audio)
+        #expect(Array(saved.unicodeScalars) == Array((directory + "/ミーティング ガイド.txt").precomposedStringWithCanonicalMapping.unicodeScalars))
+        let names = try FileManager.default.contentsOfDirectory(atPath: directory)
+        #expect(names.contains { Array($0.unicodeScalars) == Array("ミーティング ガイド.txt".precomposedStringWithCanonicalMapping.unicodeScalars) })
     }
 
     @Test func writesExactTextAndLeavesNoTemporaryFile() throws {
-        let directory = try makeTemporaryDirectory()
-        let audio = directory.appendingPathComponent("日本語 の 会議.m4a")
-        try Data("audio".utf8).write(to: audio)
+        let directory = try makeTemporaryDirectory().path
+        let audio = directory + "/日本語 の 会議.m4a"
+        try Data("audio".utf8).write(to: URL(fileURLWithPath: audio))
         let saved = try TranscriptOutput.write("一行目。\n二行目。\n", forAudio: audio)
-        #expect(saved.lastPathComponent == "日本語 の 会議.txt")
-        #expect(try String(contentsOf: saved, encoding: .utf8) == "一行目。\n二行目。\n")
-        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted() == ["日本語 の 会議.m4a", "日本語 の 会議.txt"])
-        #expect(try Data(contentsOf: audio) == Data("audio".utf8))
+        #expect(saved == directory + "/日本語 の 会議.txt")
+        #expect(try String(contentsOfFile: saved, encoding: .utf8) == "一行目。\n二行目。\n")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: directory).sorted() == ["日本語 の 会議.m4a", "日本語 の 会議.txt"])
+        #expect(try Data(contentsOf: URL(fileURLWithPath: audio)) == Data("audio".utf8))
+        #expect(try FileManager.default.attributesOfItem(atPath: saved)[.posixPermissions] as? Int == 0o644)
     }
 
     @Test func existingFilesAreNeverOverwritten() throws {
-        let directory = try makeTemporaryDirectory()
-        let audio = directory.appendingPathComponent("meeting.m4a")
-        try Data("mine".utf8).write(to: directory.appendingPathComponent("meeting.txt"))
+        let directory = try makeTemporaryDirectory().path
+        let audio = directory + "/meeting.m4a"
+        try Data("mine".utf8).write(to: URL(fileURLWithPath: directory + "/meeting.txt"))
         // A dangling symbolic link also counts as taken.
-        try FileManager.default.createSymbolicLink(atPath: directory.appendingPathComponent("meeting-2.txt").path, withDestinationPath: "/nonexistent/target")
+        try FileManager.default.createSymbolicLink(atPath: directory + "/meeting-2.txt", withDestinationPath: "/nonexistent/target")
         let saved = try TranscriptOutput.write("new", forAudio: audio)
-        #expect(saved.lastPathComponent == "meeting-3.txt")
-        #expect(try String(contentsOf: directory.appendingPathComponent("meeting.txt"), encoding: .utf8) == "mine")
-        #expect(try String(contentsOf: saved, encoding: .utf8) == "new")
-        #expect(try TranscriptOutput.write("newer", forAudio: audio).lastPathComponent == "meeting-4.txt")
+        #expect(saved == directory + "/meeting-3.txt")
+        #expect(try String(contentsOfFile: directory + "/meeting.txt", encoding: .utf8) == "mine")
+        #expect(try String(contentsOfFile: saved, encoding: .utf8) == "new")
+        #expect(try TranscriptOutput.write("newer", forAudio: audio) == directory + "/meeting-4.txt")
     }
 
     @Test func audioFileNamedLikeItsTranscriptIsNotReplaced() throws {
-        let directory = try makeTemporaryDirectory()
-        let audio = directory.appendingPathComponent("notes.txt")
-        try Data("audio bytes".utf8).write(to: audio)
-        let saved = try TranscriptOutput.write("text", forAudio: audio)
-        #expect(saved.lastPathComponent == "notes-2.txt")
-        #expect(try Data(contentsOf: audio) == Data("audio bytes".utf8))
+        let directory = try makeTemporaryDirectory().path
+        let audio = directory + "/notes.txt"
+        try Data("audio bytes".utf8).write(to: URL(fileURLWithPath: audio))
+        #expect(try TranscriptOutput.write("text", forAudio: audio) == directory + "/notes-2.txt")
+        #expect(try Data(contentsOf: URL(fileURLWithPath: audio)) == Data("audio bytes".utf8))
     }
 
     @Test func concurrentWritersGetDistinctFiles() async throws {
-        let directory = try makeTemporaryDirectory()
-        let audio = directory.appendingPathComponent("meeting.m4a")
+        let directory = try makeTemporaryDirectory().path
+        let audio = directory + "/meeting.m4a"
         let names = try await withThrowingTaskGroup(of: String.self) { group in
             for index in 0..<24 {
-                group.addTask { try TranscriptOutput.write("writer \(index)", forAudio: audio).lastPathComponent }
+                group.addTask { try TranscriptOutput.write("writer \(index)", forAudio: audio) }
             }
             return try await group.reduce(into: [String]()) { $0.append($1) }
         }
         #expect(Set(names).count == 24)
-        let files = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        let files = try FileManager.default.contentsOfDirectory(atPath: directory)
         #expect(files.count == 24 && files.allSatisfy { $0.hasSuffix(".txt") })
-        let contents = try files.map { try String(contentsOf: directory.appendingPathComponent($0), encoding: .utf8) }
+        let contents = try files.map { try String(contentsOfFile: directory + "/" + $0, encoding: .utf8) }
         #expect(Set(contents) == Set((0..<24).map { "writer \($0)" }))
     }
 
     @Test func unwritableDirectoryFailsBeforeAndDuringWriting() throws {
-        let directory = try makeTemporaryDirectory()
-        let audio = directory.appendingPathComponent("meeting.m4a")
-        try Data("audio".utf8).write(to: audio)
-        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: directory.path)
-        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path) }
-        #expect(throws: MeetrecError.directoryNotWritable(directory.path)) { try TranscriptOutput.checkWritableDirectory(for: audio) }
+        let directory = try makeTemporaryDirectory().path
+        let audio = directory + "/meeting.m4a"
+        try Data("audio".utf8).write(to: URL(fileURLWithPath: audio))
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: directory)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory) }
+        #expect(throws: MeetrecError.directoryNotWritable(directory)) { try TranscriptOutput.checkWritableDirectory(forAudio: audio) }
         do {
             _ = try TranscriptOutput.write("text", forAudio: audio)
             Issue.record("expected a write error")
@@ -253,7 +266,7 @@ private func result(_ start: Double, _ end: Double, _ text: String, final: Bool 
             guard case .cannotWriteTranscript = error else { Issue.record("unexpected \(error)"); return }
             #expect(error.exitCode == 73)
         }
-        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path) == ["meeting.m4a"])
+        #expect(try FileManager.default.contentsOfDirectory(atPath: directory) == ["meeting.m4a"])
     }
 }
 
@@ -361,7 +374,31 @@ private func readAll(_ url: URL) throws -> (samples: [Float], chunks: Int, reade
     @Test func silenceStaysSilent() throws {
         let url = try makeTemporaryDirectory().appendingPathComponent("silence.wav")
         try writeAudio(url, sampleRate: 44_100, channels: [[Float](repeating: 0, count: 44_100)])
-        #expect(try readAll(url).samples.allSatisfy { $0 == 0 })
+        let (samples, _, reader) = try readAll(url)
+        #expect(samples.allSatisfy { $0 == 0 })
+        #expect(!reader.hasSound(from: 0, to: 1))
+    }
+
+    @Test(arguments: [16_000.0, 44_100, 48_000])
+    func knowsWhichStretchesAreDigitalSilence(rate: Double) throws {
+        // 3 s silence, 2 s of a very quiet tone, 40 s silence, one single non-zero sample, 5 s silence.
+        let zeros = { (seconds: Double) in [Float](repeating: 0, count: Int(rate * seconds)) }
+        var blip = zeros(1)
+        blip[blip.count / 2] = 0.01
+        let url = try makeTemporaryDirectory().appendingPathComponent("gaps.wav")
+        try writeAudio(url, sampleRate: rate, channels: [zeros(3) + tone(440, sampleRate: rate, seconds: 2, amplitude: 0.001) + zeros(40) + blip + zeros(5)])
+        let reader = try readAll(url).reader
+        #expect(!reader.hasSound(from: 0.42, to: 2.9))
+        #expect(reader.hasSound(from: 0, to: 3.2))
+        #expect(reader.hasSound(from: 3.5, to: 4.5))
+        #expect(reader.hasSound(from: 4.9, to: 20))
+        #expect(!reader.hasSound(from: 5.2, to: 44.9))
+        #expect(reader.hasSound(from: 45.4, to: 45.6))
+        #expect(!reader.hasSound(from: 46.2, to: 51))
+        // Beyond the end and inverted ranges are simply silent.
+        #expect(!reader.hasSound(from: 60, to: 70))
+        #expect(!reader.hasSound(from: 4, to: 3))
+        #expect(reader.hasSound(from: -5, to: 500))
     }
 
     @Test func filesThatAreNotAudioAreRejected() throws {

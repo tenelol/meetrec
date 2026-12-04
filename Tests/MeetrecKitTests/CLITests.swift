@@ -87,4 +87,46 @@ import Testing
         #expect(output.status == 73)
         #expect(output.stderr.contains("\(directory.path)/日本語 file"))
     }
+
+    // Transcription paths that end before the speech model is needed.
+
+    @Test func transcribeMissingFileExplainsCauseAndFixOnStderrOnly() throws {
+        let directory = try makeTemporaryDirectory().resolvingSymlinksInPath()
+        let output = try Self.run(["-t", "会議 録音.m4a"], currentDirectory: directory)
+        #expect(output.status == 66)
+        // The child reports its working directory with /private in front of /var.
+        #expect(output.stderr.contains("Error: Audio file not found: /"))
+        #expect(output.stderr.contains("\(directory.lastPathComponent)/会議 録音.m4a\n"))
+        #expect(output.stderr.contains("Fix: "))
+        #expect(output.stdout.isEmpty)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func transcribeRejectsFilesThatAreNotAudio(toStandardOutput: Bool) throws {
+        let directory = try makeTemporaryDirectory()
+        let file = directory.appendingPathComponent("notes.m4a")
+        try Data("not audio".utf8).write(to: file)
+        let output = try Self.run(["--transcribe", file.path] + (toStandardOutput ? ["--stdout"] : []))
+        #expect(output.status == 65)
+        #expect(output.stderr.contains("Error: Cannot read audio from: "))
+        #expect(output.stdout.isEmpty)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path) == ["notes.m4a"])
+    }
+
+    @Test(arguments: [["dir", "-t", "a.m4a"], ["--stdout"], ["--timestamps"], ["--lang", "en-US"], ["-t"]])
+    func transcribeOptionMisuseIsAUsageError(arguments: [String]) throws {
+        let output = try Self.run(arguments)
+        #expect(output.status == 64)
+        #expect(output.stderr.contains("Error:"))
+        #expect(output.stderr.contains("Usage: meetrec"))
+        #expect(output.stdout.isEmpty)
+    }
+
+    @Test func helpShowsTranscribeOptions() throws {
+        let output = try Self.run(["--help"])
+        #expect(output.status == 0)
+        #expect(output.stdout.contains("meetrec --transcribe <file> [--lang <lang>] [--timestamps] [--stdout]"))
+        #expect(output.stdout.contains("-t, --transcribe <file>"))
+    }
 }
