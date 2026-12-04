@@ -43,9 +43,10 @@ def service_usage():
     for line in out.splitlines():
         if "localspeechrecognition" in line:
             rss, used = line.split()[:2]
-            parts = [float(p) for p in used.replace("-", ":").split(":")]
+            days, _, clock = used.rpartition("-")
+            parts = [float(p) for p in clock.split(":")]
             memory += int(rss) * 1024
-            cpu += sum(p * 60 ** i for i, p in enumerate(reversed(parts)))
+            cpu += float(days or 0) * 86400 + sum(p * 60 ** i for i, p in enumerate(reversed(parts)))
     return memory, cpu
 
 

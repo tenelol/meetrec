@@ -175,9 +175,9 @@ final class FakeSink: AudioSink, @unchecked Sendable {
     }
 
     func append(_ buffer: AVAudioPCMBuffer) throws(MeetrecError) {
-        let failure = lock.withLock { _failAppend }
+        let (failure, keep) = lock.withLock { (_failAppend, _keepSamples) }
         if let failure { throw failure }
-        let new = samples(of: buffer)
+        let new = keep ? samples(of: buffer) : []
         lock.withLock {
             _frames += Int(buffer.frameLength)
             if _keepSamples { _samples += new }

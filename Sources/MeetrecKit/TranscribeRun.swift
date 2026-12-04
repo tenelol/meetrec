@@ -95,6 +95,9 @@ enum TranscribeRun {
         let parts: [(part: AudioPart, speaker: Speaker?)] = separate ? [(.microphone, .me), (.system, .remote)] : [(.whole, nil)]
         let engine: any TranscriptionEngine = if let engine { engine } else { try TranscriptionSupport.defaultEngine() }
 
+        // A signal that came in while the file was being checked: nothing is recognised.
+        if let number = firstSignal() { return cancelled(number) }
+
         let progress = ProgressBox()
         let work = Task {
             for (index, (part, speaker)) in parts.enumerated() {
@@ -115,7 +118,7 @@ enum TranscribeRun {
         }
 
         workBox.withLock { $0 = work }
-        // A signal that came in while the file was being checked.
+        // One that arrived just before the task could be cancelled by the handler.
         if let number = firstSignal() {
             work.cancel()
             _ = await work.result

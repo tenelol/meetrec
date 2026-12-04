@@ -52,6 +52,8 @@ public final class EchoRemover {
         var power: [Float]
         /// By how many frames the loudspeaker lags, as assumed for this block's statistics.
         var delay = 0
+        /// Whether the block's own audio showed that delay (otherwise it was carried over).
+        var delayMeasured = false
         /// Rows of `xr` to skip so that row `taps - 1` is the system frame heard in frame 0.
         var base: Int { EchoRemover.maximumDelay - delay }
         /// Normal equations of the fit, per bin: R is taps x taps, P has taps entries.
@@ -78,6 +80,8 @@ public final class EchoRemover {
     private var previousStatistics: Block?
     private var delay = 0
     private var previousRemovedEcho = false
+    /// The last block had enough of the other side to judge by, and showed no echo.
+    private var judgedWithoutEcho = false
     private var overlap = [Float](repeating: 0, count: hop)
     private var received = 0
     private var emitted = 0
@@ -144,14 +148,14 @@ public final class EchoRemover {
             for (pending, isMicrophone) in [(microphonePending, true), (systemPending, false)] {
                 pending.withUnsafeBufferPointer { vDSP_vmul($0.baseAddress! + offset, 1, window, 1, &real, 1, vDSP_Length(Self.frameLength)) }
                 vDSP_DFT_Execute(forward, real, zeros, &outReal, &outImaginary)
-                var power: Float = 0
-                for bin in 0..<Self.bins { power += outReal[bin] * outReal[bin] + outImaginary[bin] * outImaginary[bin] }
                 if isMicrophone {
                     current.yr += outReal[0..<Self.bins]
                     current.yi += outImaginary[0..<Self.bins]
                 } else {
                     current.xr += outReal[0..<Self.bins]
                     current.xi += outImaginary[0..<Self.bins]
+                    var power: Float = 0
+                    for bin in 0..<Self.bins { power += outReal[bin] * outReal[bin] + outImaginary[bin] * outImaginary[bin] }
                     current.power.append(power)
                 }
             }
@@ -165,12 +169,13 @@ public final class EchoRemover {
 
     /// The current block is complete: compute its statistics and start the next one.
     private func close(_ output: inout [Float]) {
-        estimateDelay(from: current)
+        current.delayMeasured = estimateDelay(from: current)
         current.delay = delay
         computeStatistics(&current)
         // The delay often only becomes clear with more audio; a block that is still held
-        // back gets the better estimate too.
-        for index in waiting.indices where waiting[index].delay != delay {
+        // back and could not tell its own gets the better estimate too. One that measured
+        // its delay keeps it: the output device may have changed in between.
+        for index in waiting.indices where !waiting[index].delayMeasured && waiting[index].delay != delay {
             waiting[index].delay = delay
             computeStatistics(&waiting[index])
         }
@@ -186,40 +191,47 @@ public final class EchoRemover {
     /// phase, reappears in the microphone. Only an echo does that; a voice in the room is
     /// unrelated to the system audio at every shift, however regularly the two take turns.
     /// Without a clear answer (headphones, silence, a short last block) the delay stays.
-    private func estimateDelay(from block: Block) {
+    /// Returns whether this block gave an answer of its own.
+    private func estimateDelay(from block: Block) -> Bool {
         let frames = block.frames, bins = Self.bins
-        guard frames >= 200 else { return }
+        guard frames >= 200 else { return false }
+        // A few frames of system audio can line up with the microphone by chance.
+        let loudest = block.power.max() ?? 0
+        guard loudest > 0, block.power.count(where: { $0 > loudest * 1e-3 }) >= 60 else { return false }
         // A sample of the band where speech has its energy is enough to find the shift.
         let probes = Array(stride(from: 8, to: 200, by: 6))
-        var microphoneEnergy = [Float](repeating: 0, count: probes.count)
+        // Double: the product of two small energies must not underflow to 0/0.
+        var microphoneEnergy = [Double](repeating: 0, count: probes.count)
         for frame in 0..<frames {
             for (slot, bin) in probes.enumerated() {
                 let index = frame * bins + bin
-                microphoneEnergy[slot] += block.yr[index] * block.yr[index] + block.yi[index] * block.yi[index]
+                microphoneEnergy[slot] += Double(block.yr[index] * block.yr[index] + block.yi[index] * block.yi[index])
             }
         }
-        var scores = [Float](repeating: 0, count: Self.maximumDelay + 1)
+        var scores = [Double](repeating: 0, count: Self.maximumDelay + 1)
         for candidate in 0...Self.maximumDelay {
-            var score: Float = 0
+            var score = 0.0
             for (slot, bin) in probes.enumerated() where microphoneEnergy[slot] > 0 {
-                var real: Float = 0, imaginary: Float = 0, systemEnergy: Float = 0
+                var real = 0.0, imaginary = 0.0, systemEnergy = 0.0
                 for frame in 0..<frames {
                     let x = (frame + Self.lead - candidate) * bins + bin, y = frame * bins + bin
                     let xr = block.xr[x], xi = block.xi[x]
                     // conj(x) * y
-                    real += xr * block.yr[y] + xi * block.yi[y]
-                    imaginary += xr * block.yi[y] - xi * block.yr[y]
-                    systemEnergy += xr * xr + xi * xi
+                    real += Double(xr * block.yr[y] + xi * block.yi[y])
+                    imaginary += Double(xr * block.yi[y] - xi * block.yr[y])
+                    systemEnergy += Double(xr * xr + xi * xi)
                 }
-                if systemEnergy > 0 { score += (real * real + imaginary * imaginary) / (systemEnergy * microphoneEnergy[slot]) }
+                let denominator = systemEnergy * microphoneEnergy[slot]
+                if denominator > 0 { score += (real * real + imaginary * imaginary) / denominator }
             }
-            scores[candidate] = score / Float(probes.count)
+            scores[candidate] = score.isFinite ? score / Double(probes.count) : 0
         }
         // Unrelated signals give about 1/frames at every shift.
         let typical = scores.sorted()[scores.count / 2]
-        guard let best = scores.indices.max(by: { scores[$0] < scores[$1] }), scores[best] >= 0.01, scores[best] >= 5 * typical else { return }
+        guard let best = scores.indices.max(by: { scores[$0] < scores[$1] }), scores[best] >= 0.01, scores[best] >= 5 * typical else { return false }
         // The filter starts a little before the strongest arrival.
         delay = max(best - 2, 0)
+        return true
     }
 
     /// Fills in R (how the delayed system frames relate to each other) and P (how they
@@ -307,7 +319,7 @@ public final class EchoRemover {
             removedEcho = true
             previousRemovedEcho = true
             suppress(&er, &ei, echoReal: dr, echoImaginary: di, block: block)
-        } else if block.power[Self.lead...].contains(where: { $0 > 0 }) {
+        } else if judgedWithoutEcho {
             previousRemovedEcho = false
         }
         synthesize(er, ei, frames: block.frames, into: &output)
@@ -328,7 +340,13 @@ public final class EchoRemover {
         // Half a second of the other side is needed to judge a fit by. With less (a short
         // "yes"), the block is treated like the one before it.
         let judged = activeFrames >= 30
-        guard judged || (activeFrames > 0 && previousRemovedEcho) else { return nil }
+        judgedWithoutEcho = false
+        // Such a short block borrows the fit of its neighbours; without enough of the other
+        // side in them either, sixteen taps would be fitted to a handful of frames.
+        let support = neighbours.reduce(0) { sum, neighbour in
+            sum + (0..<neighbour.frames).count(where: { neighbour.heardPower($0) > loudest * 1e-3 && neighbour.heardPower($0) > 0 })
+        }
+        guard judged || (activeFrames > 0 && previousRemovedEcho && support >= 30) else { return nil }
         let base = block.base
 
         var dr = [Float](repeating: 0, count: frames * bins), di = dr
@@ -383,7 +401,10 @@ public final class EchoRemover {
             reductions.append(reduction.isFinite ? reduction : 0)
         }
         reductions.sort()
-        guard reductions[min(reductions.count - 1, reductions.count * 3 / 4)] >= Self.minimumEchoReduction else { return nil }
+        guard reductions[min(reductions.count - 1, reductions.count * 3 / 4)] >= Self.minimumEchoReduction else {
+            judgedWithoutEcho = true
+            return nil
+        }
         return (dr, di)
     }
 

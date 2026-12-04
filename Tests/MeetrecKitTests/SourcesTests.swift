@@ -62,7 +62,9 @@ private func clean(microphone: [Float], system: [Float], chunk: Int = 16_000) ->
     return (output, remover.removedEcho)
 }
 
-@Suite struct EchoRemoverTests {
+// One at a time: these tests compute for seconds and would otherwise keep the
+// time-limited tests elsewhere from getting a thread.
+@Suite(.serialized) struct EchoRemoverTests {
     @Test func microphonePassesThroughWhenNothingWasPlayed() {
         let microphone = speechLike(seconds: 24, seed: 1)
         let (output, removed) = clean(microphone: microphone, system: .init(repeating: 0, count: microphone.count))
@@ -164,6 +166,31 @@ private func clean(microphone: [Float], system: [Float], chunk: Int = 16_000) ->
         // From the first block on: the delay found later is applied to it too.
         #expect(decibels(power(output) / power(microphone)) < -20)
         #expect(decibels(power(output[..<(18 * 16_000)]) / power(microphone[..<(18 * 16_000)])) < -20)
+    }
+
+    @Test func aDelayThatAppearsLaterLeavesTheBlocksBeforeItAlone() {
+        // Built-in loudspeakers for 40 s, then a Bluetooth one that plays 300 ms late.
+        let system = speechLike(seconds: 84, seed: 30)
+        let change = 40 * 16_000
+        let direct = echo(of: system)
+        let late = echo(of: [Float](repeating: 0, count: 4800) + system.dropLast(4800))
+        let noise = speechLike(seconds: 84, seed: 31, burst: 10, pause: 0).map { $0 * 0.001 }
+        let microphone = (0..<system.count).map { ($0 < change ? direct[$0] : late[$0]) + noise[$0] }
+        let (output, _) = clean(microphone: microphone, system: system)
+        // The block just before the change was measured with no delay and keeps it.
+        let before = (22 * 16_000)..<(38 * 16_000)
+        #expect(decibels(power(output[before]) / power(microphone[before])) < -20)
+        let after = (62 * 16_000)..<(80 * 16_000)
+        #expect(decibels(power(output[after]) / power(microphone[after])) < -15)
+    }
+
+    @Test func nearlySilentAudioDoesNotBreakTheDelaySearch() {
+        // Energies whose product is below what single precision can hold.
+        let system = speechLike(seconds: 24, seed: 32).map { $0 * 1e-13 }
+        let microphone = echo(of: system)
+        let (output, _) = clean(microphone: microphone, system: system)
+        #expect(output.count == microphone.count)
+        #expect(output.allSatisfy { $0.isFinite })
     }
 
     @Test func oneLoudMomentDoesNotHideAQuietSpeakerLater() {
@@ -774,6 +801,7 @@ private func writeRecording(_ url: URL, seconds: Double = 3, onset: Double = 0) 
             fileArgument: fixture.audio.path, language: "ja-JP", timestamps: false, toStandardOutput: false,
             engine: engine, hasSourceTracks: { _ in hook.send(SIGINT); return true }, watchSignals: hook.install)
         #expect(code == 128 + SIGINT)
+        #expect(engine.calls.withLock { $0.isEmpty })
         #expect(fixture.files == ["meeting.wav"])
     }
 
@@ -868,5 +896,19 @@ private func writeRecording(_ url: URL, seconds: Double = 3, onset: Double = 0) 
         #expect(MeetrecCommand.shellQuoted("/rec/会議 メモ.m4a") == "'/rec/会議 メモ.m4a'")
         #expect(MeetrecCommand.shellQuoted("/rec/it's.m4a") == "'/rec/it'\\''s.m4a'")
         #expect(MeetrecCommand.shellQuoted("") == "''")
+    }
+}
+
+@Suite(.serialized) struct SignalHandoverTests {
+    @Test func aSignalGoesOnceToWhoeverWatchesAtThatMoment() async {
+        let first = Mutex(0), second = Mutex(0)
+        let watcher = SignalWatcher(signals: [SIGUSR1]) { _ in first.withLock { $0 += 1 } }
+        kill(getpid(), SIGUSR1)
+        #expect(await eventually { first.withLock { $0 } == 1 })
+        watcher.setHandler { _ in second.withLock { $0 += 1 } }
+        kill(getpid(), SIGUSR1)
+        #expect(await eventually { second.withLock { $0 } == 1 })
+        #expect(first.withLock { $0 } == 1)
+        withExtendedLifetime(watcher) {}
     }
 }

@@ -83,32 +83,33 @@ public struct MeetrecCommand: AsyncParsableCommand {
     public func run() async throws {
         let code: Int32
         do {
-            // Between the end of the recording and the start of its transcription nobody
-            // else watches for signals. This watcher covers that moment, so that Ctrl+C
-            // there is answered like a cancelled transcription instead of killing meetrec.
-            let handingOver = Mutex<String?>(nil)
-            let bridge = autoTranscribe ? SignalWatcher { number in
-                guard let saved = handingOver.withLock({ $0 }) else { return }
-                Console.line("Cancelled. No transcript was saved.")
-                Console.line(Self.transcribeLaterHint(saved))
-                _exit(128 + number)
-            } : nil
-            defer { withExtendedLifetime(bridge) {} }
+            // With --auto-transcribe the recording's signal watcher is kept and handed on
+            // to the transcription: one watcher, so that no signal is missed between the
+            // two and none is answered twice.
+            let recordingWatcher = Mutex<SignalWatcher?>(nil)
             let transcription = { (file: String) async throws(MeetrecError) -> Int32 in
                 try await TranscribeRun.run(
                     fileArgument: file, language: lang ?? Self.defaultLanguage, timestamps: timestamps, toStandardOutput: stdout,
                     speakers: speakers, format: format ?? .txt,
                     watchSignals: { handler in
-                        let watcher = SignalWatcher(handler: handler)
-                        handingOver.withLock { $0 = nil }
+                        guard let watcher = recordingWatcher.withLock({ $0 }) else { return SignalWatcher(handler: handler) }
+                        watcher.setHandler(handler)
                         return watcher
                     })
             }
             if let transcribe {
                 code = try await transcription(transcribe)
             } else {
-                let recording = try await RecordingRun.run(directoryArgument: directory, finished: { saved in
-                    if autoTranscribe { handingOver.withLock { $0 = saved } }
+                let recording = try await RecordingRun.run(directoryArgument: directory, finished: { saved, code, watcher in
+                    guard autoTranscribe else { return }
+                    // Until the transcription takes over: a signal now means "no transcript".
+                    watcher.setHandler { number in
+                        Console.line("Cancelled. No transcript was saved.")
+                        Console.line(Self.transcribeLaterHint(saved))
+                        // A problem with the recording is the more important one to report.
+                        _exit(code != 0 ? code : 128 + number)
+                    }
+                    recordingWatcher.withLock { $0 = watcher }
                 })
                 code = try await Self.afterRecording(recording, autoTranscribe: autoTranscribe, transcribe: transcription)
             }
@@ -206,8 +207,11 @@ enum RecordingRun {
         var saved: String?
     }
 
-    /// `finished` is told the path of a saved recording while signals are still watched here.
-    static func run(directoryArgument: String?, finished: (String) -> Void = { _ in }) async throws(MeetrecError) -> Outcome {
+    /// `finished` is told the path and exit code of a saved recording, and gets the signal
+    /// watcher so that it can keep watching once the recording is done.
+    static func run(
+        directoryArgument: String?, finished: (String, Int32, SignalWatcher) -> Void = { _, _, _ in }
+    ) async throws(MeetrecError) -> Outcome {
         signal(SIGPIPE, SIG_IGN)
         let directory = try OutputLocation.prepareDirectory(directoryArgument)
         try await Permissions.ensureMicrophoneAccess(onPrompt: {
@@ -293,7 +297,7 @@ enum RecordingRun {
         switch await recorder.stop() {
         case .success(let summary):
             let code = report(summary, url: url)
-            finished(url.path)
+            finished(url.path, code, watcher)
             return Outcome(code: code, saved: url.path)
         case .failure(let error):
             Console.error(error)

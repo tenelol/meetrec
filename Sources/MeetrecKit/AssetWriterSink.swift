@@ -143,12 +143,15 @@ public final class AssetWriterSink: AudioSink, @unchecked Sendable {
     }
 
     public func finish() async throws(MeetrecError) {
-        try throwIfFailed()
+        if writer.status == .failed { try throwIfFailed() }
+        // Also after a refused append: what was written before it is closed properly, and
+        // the failure is reported afterwards.
         for input in inputs { input.markAsFinished() }
         await writer.finishWriting()
         if writer.status != .completed {
             throw .writerFailed(writer.error?.localizedDescription ?? "finishing failed (status \(writer.status.rawValue))")
         }
+        if let broken { throw broken }
     }
 
     public func cancel() {
