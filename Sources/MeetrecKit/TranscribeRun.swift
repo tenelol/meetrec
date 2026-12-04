@@ -118,9 +118,9 @@ enum TranscribeRun {
         let outcome = await withTaskCancellationHandler { await work.result } onCancel: { work.cancel() }
         display.cancel()
         await display.value
+        if Console.isTerminal { Console.status("") }
         // The display may have stopped before it got to say this.
         announceReleases(progress)
-        if Console.isTerminal { Console.status("") }
 
         switch outcome {
         case .success:
